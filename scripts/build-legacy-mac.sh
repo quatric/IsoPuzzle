@@ -68,7 +68,7 @@ for arch in ppc i386; do
     $CC $CFLAGS -c "$f" -o "$o"
     objs="$objs $o"
   done
-  $CC -O2 -Wall -DLEGACY_MAC=1 -DAPP_VERSION=\"${VERSION:-0.0.0-dev}\" -I$INC -Isrc -c src/isopuzzle.m -o "$O/isopuzzle.o"
+  $CC -O2 -std=gnu99 -Wall -DLEGACY_MAC=1 -DAPP_VERSION=\"${VERSION:-0.0.0-dev}\" -I$INC -Isrc -c src/isopuzzle.m -o "$O/isopuzzle.o"
   $CC "$O/isopuzzle.o" $objs -framework Cocoa -framework CoreFoundation -framework IOKit $(libs_for $arch) -o "$O/IsoPuzzle"
 done
 $T-lipo -create "$B/ppc/IsoPuzzle" "$B/i386/IsoPuzzle" -output "$B/IsoPuzzle"
