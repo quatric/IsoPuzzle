@@ -32,6 +32,13 @@ if [ ! -d "$SDK103" ]; then
   curl -fsSL https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX10.3.9.sdk.tar.xz | tar -C "$SDKS" -xJ
 fi
 
+# GCC 14 cannot pair "#pragma options align=reset" with "#pragma pack(...)" in the 10.4u IOKit storage headers
+INC=$B/include
+mkdir -p "$INC/IOKit/storage"
+for f in $(grep -l '^#pragma options align=reset' "$SDK"/System/Library/Frameworks/IOKit.framework/Headers/storage/*.h); do
+  sed 's/^#pragma options align=reset/#pragma pack()/' "$f" > "$INC/IOKit/storage/$(basename "$f")"
+done
+
 LD=$(command -v $T-ld)
 cc_for() {
   case $1 in
@@ -54,14 +61,14 @@ for arch in ppc i386; do
   CC=$(cc_for $arch)
   O=$B/$arch; mkdir -p "$O"
   echo "== $arch: IsoPuzzle"
-  CFLAGS="-O2 -std=gnu11 -Wall -Wno-unknown-pragmas -DLEGACY_MAC=1 -DAPP_VERSION=\"${VERSION:-0.0.0-dev}\" -Isrc"
+  CFLAGS="-O2 -std=gnu11 -Wall -Wno-unknown-pragmas -DLEGACY_MAC=1 -DAPP_VERSION=\"${VERSION:-0.0.0-dev}\" -I$INC -Isrc"
   objs=
   for f in $SRC; do
     o=$O/$(basename "$f" .c).o
     $CC $CFLAGS -c "$f" -o "$o"
     objs="$objs $o"
   done
-  $CC -O2 -Wall -DLEGACY_MAC=1 -DAPP_VERSION=\"${VERSION:-0.0.0-dev}\" -Isrc -c src/isopuzzle.m -o "$O/isopuzzle.o"
+  $CC -O2 -Wall -DLEGACY_MAC=1 -DAPP_VERSION=\"${VERSION:-0.0.0-dev}\" -I$INC -Isrc -c src/isopuzzle.m -o "$O/isopuzzle.o"
   $CC "$O/isopuzzle.o" $objs -framework Cocoa -framework CoreFoundation -framework IOKit $(libs_for $arch) -o "$O/IsoPuzzle"
 done
 $T-lipo -create "$B/ppc/IsoPuzzle" "$B/i386/IsoPuzzle" -output "$B/IsoPuzzle"
