@@ -1,0 +1,67 @@
+# IsoPuzzle
+
+CD/DVD recovery for macOS, Windows and Linux: it gets as much as possible off damaged, badly
+burned or scratched discs. It reads the disc sector by sector, goes around the unreadable
+parts first, comes back to retry them one sector at a time, and keeps a map of what it has, so you
+can pause, resume later, or fill the gaps from another image of the same disc ("puzzle" the
+pieces together).
+
+* **Data CDs and DVDs** (2048-byte sectors): written to `recovered.iso`.
+* **Audio CD, VCD and SVCD** (tick *Audio / VCD / SVCD (raw 2352)*): raw 2352-byte sectors are
+  written to `recovered.bin` with a `recovered.cue`. The cue sheet describes the disc as one track
+  (AUDIO, or MODE2/2352 when the first sector has a data sync pattern); split it afterwards
+  with any cue tool.
+* **Import File**: fills the sectors still missing from another image of the same disc (an ISO,
+  or a BIN for raw mode). Sectors that are all zeros count as missing, since other tools write
+  zeros for what they could not read.
+* **Pause / Start**: the map is saved next to the image as `recovered.iso.map` (one byte per
+  sector: 0 not tried, 1 good, 2 unreadable) and is picked up again by the next run into the same folder.
+* **Give Up On Failure**: stop after N single-sector passes (Never keeps going until paused).
+* **On Completion**: eject the disc and/or shut the computer down.
+* The coloured grid is the disc: green read, red unreadable, yellow partly read, grey not tried.
+
+There is no ASPI or other driver to install: it uses the operating system's own interfaces
+(`DKIOCCDREAD` on macOS, SCSI READ CD through `SG_IO` on Linux and `SCSI_PASS_THROUGH_DIRECT`
+on Windows). Reading a drive needs administrator rights on Windows and Linux (`sudo`, or membership of the
+`cdrom` group on Linux), and on a Mac you may need to run `IsoPuzzle.app/Contents/MacOS/IsoPuzzle`
+from a terminal with `sudo` if the raw disc node is not readable by your account.
+
+It can also start straight away from a terminal: `IsoPuzzle <drive or image file> [output folder]`.
+
+Not done: C2 error pointers, drive read-offset calibration and AccurateRip-style verification for
+Audio CDs, and reading the table of contents (so no per-track split).
+
+## Download
+
+Builds are on the [Releases](https://github.com/quatric/IsoPuzzle/releases) page.
+
+| File | For |
+| --- | --- |
+| `IsoPuzzle-macos-universal-app.zip` | macOS 10.9 and later, Intel and Apple silicon |
+| `IsoPuzzle-macos-legacy-ppc-i386-app.zip` | Mac OS X 10.3 to 10.8, PowerPC and Intel (IsoPuzzle Legacy) |
+| `IsoPuzzle-windows-x86_64.zip`, `-x86.zip` | Windows XP and later |
+| `IsoPuzzle-linux-x86_64.tar.gz`, `-aarch64.tar.gz` | Linux with X11 (`libX11.so.6`) |
+
+## Building
+
+The layout follows [DazzleRecorder](https://github.com/quatric/DazzleRecorder).
+
+```sh
+make all test                       # macOS: build/IsoPuzzle.app (Universal 2, macOS 10.9), runs the tests
+scripts/build-legacy-mac.sh         # Mac OS X 10.3-10.8 (PowerPC + i386), in the powerpc-apple-darwin8 toolchain
+scripts/build-all.sh linux          # needs libx11-dev
+scripts/build-all.sh windows        # needs MinGW-w64 (the -posix compilers)
+```
+
+| File | |
+| --- | --- |
+| `src/rescue.c` | sector map, passes, merge, raw CD reads, `.cue` |
+| `src/app_core.c` | the worker thread, drive discovery, eject, shutdown (shared by every window) |
+| `src/isopuzzle.m` | Cocoa window; one source for the regular and the legacy Mac app |
+| `src/gui_win32.c`, `src/gui_x11.c` | Windows and Linux windows |
+| `tests/test_rescue.c` | reads a short image, resumes from the map, merges, and checks a raw image and its cue |
+
+## Status
+
+The recovery logic is tested on image files on macOS and Windows (under Wine). The disc paths (reading a
+real drive, and the raw 2352-byte reads on all three systems) have not been run against a physical disc yet.

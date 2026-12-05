@@ -1,0 +1,39 @@
+#!/bin/sh
+# Builds IsoPuzzle for Linux and Windows with GCC. Nothing but the compiler is needed: the Linux
+# build links libX11 only (apt install libx11-dev); the Windows builds are static MinGW-w64.
+#   scripts/build-all.sh linux      native, into dist/linux-<arch>
+#   scripts/build-all.sh windows    x86_64 and x86, into dist/windows-x86_64 and dist/windows-x86
+#
+# Windows XP and 7 need binaries linked against msvcrt.dll, which is what Debian/Ubuntu's
+# gcc-mingw-w64 (the -posix compilers) uses. Override the compilers with
+#   WIN_CC_x86_64=... WIN_CC_x86=...
+set -e
+cd "$(dirname "$0")/.."
+VERSION=${VERSION:-0.0.0-dev}
+OUT=${OUT:-dist}
+V="-DAPP_VERSION=\"$VERSION\""
+COMMON="-O2 -Wall -Wextra -std=gnu11 -Isrc"
+mkdir -p build
+
+case $1 in
+linux)
+  d=$OUT/linux-$(uname -m); mkdir -p "$d"
+  ${CC:-gcc} $COMMON $V src/gui_x11.c src/app_core.c src/rescue.c -lX11 -lpthread -o "$d/IsoPuzzle"
+  ${CC:-gcc} $COMMON tests/test_rescue.c src/rescue.c -o build/test_rescue && build/test_rescue
+  ;;
+windows)
+  for arch in x86_64 x86; do
+    case $arch in
+    x86_64) cc=${WIN_CC_x86_64:-x86_64-w64-mingw32-gcc-posix}; xpver=2 ;;
+    x86)    cc=${WIN_CC_x86:-i686-w64-mingw32-gcc-posix};      xpver=1 ;;
+    esac
+    d=$OUT/windows-$arch; mkdir -p "$d"
+    # Windows XP (5.1; XP x64 is 5.2) only loads a binary that asks for no more than that
+    $cc $COMMON $V src/gui_win32.c src/app_core.c src/rescue.c -static -mwindows \
+        -Wl,--major-os-version=5,--minor-os-version=$xpver,--major-subsystem-version=5,--minor-subsystem-version=$xpver \
+        -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32 -o "$d/IsoPuzzle.exe"
+    $cc $COMMON tests/test_rescue.c src/rescue.c -static -o "build/test_rescue-$arch.exe"
+  done
+  ;;
+*) echo "usage: $0 linux|windows" >&2; exit 1 ;;
+esac

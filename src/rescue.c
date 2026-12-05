@@ -1,0 +1,237 @@
+#include "rescue.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <ntddscsi.h>
+/* one worker thread owns each descriptor, so seek+read is as good as pread here */
+static long long rd(int fd, void *b, size_t n, long long off) { return _lseeki64(fd, off, SEEK_SET) < 0 ? -1 : _read(fd, b, (unsigned)n); }
+static long long wr(int fd, const void *b, size_t n, long long off) { return _lseeki64(fd, off, SEEK_SET) < 0 ? -1 : _write(fd, b, (unsigned)n); }
+static void grow(int fd, long long size) {
+    LARGE_INTEGER p; p.QuadPart = size;
+    SetFilePointerEx((HANDLE)_get_osfhandle(fd), p, NULL, FILE_BEGIN); SetEndOfFile((HANDLE)_get_osfhandle(fd));
+}
+/* a SCSI command to the drive; data comes back in buf */
+static int scsi(int fd, const unsigned char *cdb, int cl, void *buf, long len) {
+    SCSI_PASS_THROUGH_DIRECT s; DWORD got; memset(&s, 0, sizeof s);
+    s.Length = sizeof s; s.CdbLength = (UCHAR)cl; s.DataIn = SCSI_IOCTL_DATA_IN; s.DataTransferLength = len;
+    s.TimeOutValue = 30; s.DataBuffer = buf; memcpy(s.Cdb, cdb, cl);
+    return DeviceIoControl((HANDLE)_get_osfhandle(fd), IOCTL_SCSI_PASS_THROUGH_DIRECT, &s, sizeof s, &s, sizeof s, &got, NULL) && s.ScsiStatus == 0;
+}
+#else
+#define O_BINARY 0
+#include <sys/ioctl.h>
+#ifdef LEGACY_MAC   /* Mac OS X 10.3 may not have pread/pwrite; one thread owns each descriptor */
+static long long rd(int fd, void *b, size_t n, long long off) { return lseek(fd, off, SEEK_SET) < 0 ? -1 : read(fd, b, n); }
+static long long wr(int fd, const void *b, size_t n, long long off) { return lseek(fd, off, SEEK_SET) < 0 ? -1 : write(fd, b, n); }
+#else
+static long long rd(int fd, void *b, size_t n, long long off) { return pread(fd, b, n, off); }
+static long long wr(int fd, const void *b, size_t n, long long off) { return pwrite(fd, b, n, off); }
+#endif
+static void grow(int fd, long long size) { if (ftruncate(fd, size)) {} }
+#ifdef __APPLE__
+#include <sys/disk.h>
+#include <IOKit/storage/IOCDTypes.h>
+#include <IOKit/storage/IOCDMediaBSDClient.h>
+#else
+#include <linux/fs.h>
+#include <scsi/sg.h>
+static int scsi(int fd, const unsigned char *cdb, int cl, void *buf, long len) {
+    sg_io_hdr_t h; unsigned char sense[32]; memset(&h, 0, sizeof h);
+    h.interface_id = 'S'; h.cmd_len = (unsigned char)cl; h.cmdp = (unsigned char *)cdb;
+    h.dxfer_direction = SG_DXFER_FROM_DEV; h.dxferp = buf; h.dxfer_len = (unsigned)len;
+    h.sbp = sense; h.mx_sb_len = sizeof sense; h.timeout = 30000;
+    return ioctl(fd, SG_IO, &h) == 0 && h.status == 0 && h.host_status == 0 && h.driver_status == 0;
+}
+#endif
+#endif
+
+static void say(rescue_t *r, const char *fmt, ...) {
+    char b[512]; va_list a;
+    va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+    if (r->log) r->log(r->ctx, b);
+}
+
+/* One raw 2352-byte sector run from a drive. Untested on real discs here: see the README. */
+static int cd_read(int fd, long lba, long cnt, unsigned char *b) {
+#ifdef __APPLE__
+    static int cdda;   /* shortcut: if the drive refuses the all-areas read, use the CD-DA user area for the rest of the run */
+    for (int tries = 0; tries < 2; tries++) {
+        dk_cd_read_t c; memset(&c, 0, sizeof c);
+        c.offset = (uint64_t)lba * SS_RAW; c.buffer = b; c.bufferLength = (uint32_t)(cnt * SS_RAW);
+        c.sectorArea = cdda ? kCDSectorAreaUser : (kCDSectorAreaSync | kCDSectorAreaHeader | kCDSectorAreaSubHeader | kCDSectorAreaUser | kCDSectorAreaAuxiliary);
+        c.sectorType = cdda ? kCDSectorTypeCDDA : kCDSectorTypeUnknown;
+        if (ioctl(fd, DKIOCCDREAD, &c) == 0) return 1;
+        if (cdda || errno != EINVAL) return 0;
+        cdda = 1;
+    }
+    return 0;
+#else
+    /* READ CD: any sector type, sync + headers + user data + EDC/ECC = 2352 bytes */
+    unsigned char cdb[12] = { 0xBE, 0, (unsigned char)(lba >> 24), (unsigned char)(lba >> 16), (unsigned char)(lba >> 8), (unsigned char)lba,
+                              (unsigned char)(cnt >> 16), (unsigned char)(cnt >> 8), (unsigned char)cnt, 0xF8, 0, 0 };
+    return scsi(fd, cdb, 12, b, cnt * SS_RAW);
+#endif
+}
+
+long rescue_probe(rescue_t *r, int fd, int raw, char *why, size_t n) {
+    r->raw = raw; r->dev = 0; r->ss = raw ? SS_RAW : SS_DATA;
+#ifdef _WIN32
+    unsigned char cap[8], cdb[10] = { 0x25 };
+    GET_LENGTH_INFORMATION li; DWORD got;
+    (void)why; (void)n;
+    if (raw && scsi(fd, cdb, 10, cap, 8)) { r->dev = 1; r->chunk = 16; return (((long)cap[0] << 24) | (cap[1] << 16) | (cap[2] << 8) | cap[3]) + 1; }
+    if (DeviceIoControl((HANDLE)_get_osfhandle(fd), IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &li, sizeof li, &got, NULL)) {
+        r->dev = 1; r->chunk = raw ? 16 : 64; return (long)(li.Length.QuadPart / SS_DATA);
+    }
+    r->chunk = raw ? 16 : 64;
+    return (long)(_filelengthi64(fd) / r->ss);       /* an image file */
+#else
+    struct stat st;
+    fstat(fd, &st);
+    r->chunk = raw ? 16 : 64;
+    if (S_ISREG(st.st_mode)) return st.st_size / r->ss;
+    r->dev = 1;
+#ifdef __APPLE__
+    uint32_t bs = 0; uint64_t bc = 0;
+    if (ioctl(fd, DKIOCGETBLOCKSIZE, &bs) || ioctl(fd, DKIOCGETBLOCKCOUNT, &bc)) {
+        snprintf(why, n, "cannot get the disc size: %s", strerror(errno)); return -1;
+    }
+    if (bs == SS_RAW) { r->raw = 1; r->ss = SS_RAW; r->chunk = 16; }   /* the drive calls it an audio / raw disc */
+    else if (bs != SS_DATA) { snprintf(why, n, "sector size %u is not supported", bs); return -1; }
+    return (long)bc;
+#else
+    if (raw) {
+        unsigned char cap[8], cdb[10] = { 0x25 };
+        if (!scsi(fd, cdb, 10, cap, 8)) { snprintf(why, n, "cannot get the disc size (READ CAPACITY failed)"); return -1; }
+        return (((long)cap[0] << 24) | (cap[1] << 16) | (cap[2] << 8) | cap[3]) + 1;
+    }
+    uint64_t bytes = 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes)) { snprintf(why, n, "cannot get the disc size: %s", strerror(errno)); return -1; }
+    return (long)(bytes / SS_DATA);
+#endif
+#endif
+}
+
+static void save(rescue_t *r) {
+    FILE *f = fopen(r->map_path, "wb");
+    if (!f) return;
+    fwrite(r->map, 1, r->total, f); fclose(f);
+    r->saved = time(NULL);
+}
+
+int rescue_open(rescue_t *r, const char *iso, long n) {
+    struct stat st; FILE *f;
+    snprintf(r->iso, sizeof r->iso, "%s", iso);
+    snprintf(r->map_path, sizeof r->map_path, "%s.map", iso);
+    r->out = open(iso, O_RDWR | O_CREAT | O_BINARY, 0644);
+    if (r->out < 0) { say(r, "Cannot create %s: %s", iso, strerror(errno)); return -1; }
+    fstat(r->out, &st);
+    if (st.st_size && st.st_size != (off_t)n * r->ss) {
+        say(r, "%s exists with a different size; move it away or pick another folder", iso);
+        close(r->out); r->out = -1; return -1;
+    }
+    grow(r->out, (long long)n * r->ss);   /* unread sectors read back as zeros */
+    r->map = calloc(n, 1);
+    r->good = r->bad = 0;
+    if (stat(r->map_path, &st) == 0 && st.st_size == n && (f = fopen(r->map_path, "rb"))) {
+        if (fread(r->map, 1, n, f) != (size_t)n) memset(r->map, 0, n);
+        fclose(f);
+    }
+    for (long i = 0; i < n; i++) { r->good += r->map[i] == 1; r->bad += r->map[i] == 2; }
+    r->total = n;
+    r->saved = time(NULL);
+    return 0;
+}
+
+static void mark(rescue_t *r, long k, int v) {
+    r->good -= r->map[k] == 1; r->bad -= r->map[k] == 2;
+    r->map[k] = v;
+    r->good += v == 1; r->bad += v == 2;
+}
+
+static int put(rescue_t *r, long i, long c, const unsigned char *b) {
+    if (wr(r->out, b, c * r->ss, (long long)i * r->ss) != (long long)c * r->ss) {
+        say(r, "Write failed: %s", strerror(errno)); r->stop = 1; return 0;
+    }
+    for (long k = i; k < i + c; k++) mark(r, k, 1);
+    return 1;
+}
+
+static int get(rescue_t *r, int fd, long i, long c, unsigned char *b) {
+    if (r->raw && r->dev) return cd_read(fd, i, c, b);
+    return rd(fd, b, c * r->ss, (long long)i * r->ss) == (long long)c * r->ss;
+}
+
+static void tick(rescue_t *r) { if (time(NULL) - r->saved >= 10) save(r); }
+
+int rescue_read(rescue_t *r, int fd, int giveup) {
+    unsigned char *buf = malloc((size_t)r->chunk * r->ss);
+    long n = r->total;
+    say(r, "Reading %ld sectors of %d bytes (%ld MB)", n, r->ss, n * r->ss >> 20);
+    for (long i = 0; i < n && !r->stop; i += r->chunk) {
+        long c = n - i < r->chunk ? n - i : r->chunk; int todo = 0;
+        for (long k = i; k < i + c; k++) todo |= r->map[k] == 0;
+        if (todo && get(r, fd, i, c, buf)) put(r, i, c, buf);
+        tick(r);
+    }
+    for (int pass = 1; !r->stop && r->good < n; pass++) {
+        if (giveup && pass > giveup) { say(r, "Giving up after %d passes", giveup); break; }
+        say(r, "Pass %d: %ld sectors left", pass, n - r->good);
+        for (long k = 0; k < n && !r->stop; k++) {
+            if (r->map[k] == 1) continue;
+            if (get(r, fd, k, 1, buf)) { if (put(r, k, 1, buf) && r->verbose) say(r, "sector %ld recovered", k); }
+            else { mark(r, k, 2); if (r->verbose) say(r, "sector %ld unreadable", k); }
+            tick(r);
+        }
+    }
+    free(buf);
+    return !r->stop;
+}
+
+long rescue_merge(rescue_t *r, int fd) {
+    unsigned char *b = malloc(r->ss); long got = 0;
+    for (long k = 0; k < r->total && !r->stop; k++) {
+        if (r->map[k] == 1 || rd(fd, b, r->ss, (long long)k * r->ss) != r->ss) continue;
+        /* shortcut: a zero sector counts as missing, because other tools write zeros
+         * for what they could not read; a real all-zero sector is just re-read from the disc */
+        for (int i = 0; i < r->ss; i++) if (b[i]) { got += put(r, k, 1, b); break; }
+    }
+    free(b);
+    return got;
+}
+
+/* shortcut: one track for the whole disc. A multi-track Audio CD or VCD plays as one long track
+ * from this cue sheet; split it with any cue tool once the data is safe. */
+static void cue(rescue_t *r) {
+    unsigned char h[16] = { 0 }; const char *type = "AUDIO", *base = strrchr(r->iso, '/');
+    if (!base) base = strrchr(r->iso, '\\');
+    base = base ? base + 1 : r->iso;
+    if (r->map[0] == 1 && rd(r->out, h, 16, 0) == 16 && h[0] == 0 && h[11] == 0 && h[1] == 0xFF)
+        type = h[15] == 1 ? "MODE1/2352" : "MODE2/2352";   /* sync pattern: a data or video track */
+    char p[1100]; snprintf(p, sizeof p, "%.*s.cue", (int)(strlen(r->iso) - (strlen(r->iso) > 4 ? 4 : 0)), r->iso);
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fprintf(f, "FILE \"%s\" BINARY\n  TRACK 01 %s\n    INDEX 01 00:00:00\n", base, type);
+    fclose(f);
+}
+
+void rescue_close(rescue_t *r) {
+    if (r->out < 0 || !r->map) return;
+    save(r);
+    if (r->ss == SS_RAW) cue(r);
+    close(r->out); r->out = -1;
+}
+
+void rescue_free(rescue_t *r) { free(r->map); r->map = NULL; r->total = r->good = r->bad = 0; }

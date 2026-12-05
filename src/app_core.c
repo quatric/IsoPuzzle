@@ -1,0 +1,204 @@
+#include "app_core.h"
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#include <winioctl.h>
+#define SEP '\\'
+static void sleep_ms(int ms) { Sleep(ms); }
+static int run(char *const argv[]) { return (int)_spawnvp(_P_WAIT, argv[0], (const char *const *)argv); }
+#else
+#include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define SEP '/'
+#define O_BINARY 0
+static void sleep_ms(int ms) { usleep(ms * 1000); }
+static int run(char *const argv[]) {   /* no shell, and fork+exec works back to Mac OS X 10.3 */
+    int st; pid_t p = fork();
+    if (p == 0) { execvp(argv[0], argv); _exit(127); }
+    if (p < 0) return -1;
+    waitpid(p, &st, 0);
+    return st;
+}
+#endif
+
+static void say(app_t *a, const char *fmt, ...) {
+    char b[512]; va_list v;
+    va_start(v, fmt); vsnprintf(b, sizeof b, fmt, v); va_end(v);
+    if (a->on_log) a->on_log(a->ctx, b);
+}
+
+static void fwd(void *ctx, const char *m) { app_t *a = ctx; if (a->on_log) a->on_log(a->ctx, m); }
+
+void app_init(app_t *a, void (*on_log)(void *, const char *), void (*on_done)(void *), void *ctx) {
+    memset(a, 0, sizeof *a);
+    a->r.out = -1; a->on_log = on_log; a->on_done = on_done; a->ctx = ctx;
+}
+
+/* ---- drives and trays ---- */
+
+int app_drives(char (*out)[64], int max) {
+    int n = 0;
+#if defined(_WIN32)
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26 && n < max; i++) {
+        char root[4] = { 'A' + i, ':', '\\', 0 };
+        if ((mask >> i & 1) && GetDriveTypeA(root) == DRIVE_CDROM) snprintf(out[n++], 64, "%c:", 'A' + i);
+    }
+#elif defined(__APPLE__)
+    char line[256]; FILE *f = popen("drutil status 2>/dev/null", "r");
+    if (!f) return 0;
+    while (n < max && fgets(line, sizeof line, f)) {
+        char *p = strstr(line, "/dev/disk");
+        if (p) { int k = (int)strcspn(p, " \t\r\n"); snprintf(out[n++], 64, "%.*s", k, p); }
+    }
+    pclose(f);
+#else
+    for (int i = 0; i < 8 && n < max; i++) {
+        char p[32]; snprintf(p, sizeof p, "/dev/sr%d", i);
+        if (access(p, F_OK) == 0) snprintf(out[n++], 64, "%s", p);
+    }
+#endif
+    return n;
+}
+
+void app_tray(const char *dev, int eject) {
+#if defined(_WIN32)
+    char p[16]; snprintf(p, sizeof p, "\\\\.\\%c:", dev[0]);
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD got;
+    if (h != INVALID_HANDLE_VALUE) {
+        DeviceIoControl(h, eject ? IOCTL_STORAGE_EJECT_MEDIA : IOCTL_STORAGE_LOAD_MEDIA, NULL, 0, NULL, 0, &got, NULL);
+        CloseHandle(h);
+    }
+#elif defined(__APPLE__)
+    (void)dev;
+    char *ej[] = { "drutil", "tray", "eject", NULL }, *ld[] = { "drutil", "tray", "close", NULL };
+    run(eject ? ej : ld);
+#else
+    char d[64]; snprintf(d, sizeof d, "%s", dev && *dev ? dev : "/dev/sr0");
+    char *ej[] = { "eject", d, NULL }, *ld[] = { "eject", "-t", d, NULL };
+    run(eject ? ej : ld);
+#endif
+}
+
+static void power_off(void) {
+#if defined(_WIN32)
+    char *c[] = { "shutdown", "/s", "/t", "10", NULL };
+#elif defined(__APPLE__)
+    char *c[] = { "osascript", "-e", "tell application \"System Events\" to shut down", NULL };
+#else
+    char *c[] = { "systemctl", "poweroff", NULL };
+#endif
+    run(c);
+}
+
+/* ---- jobs ---- */
+
+static int open_source(app_t *a, char *dev, size_t n) {
+    const char *s = a->source;
+#if defined(_WIN32)
+    if (isalpha((unsigned char)s[0]) && (!s[1] || (s[1] == ':' && !s[2])))
+        snprintf(dev, n, "\\\\.\\%c:", s[0]);
+    else snprintf(dev, n, "%s", s);
+#elif defined(__APPLE__)
+    if (!strncmp(s, "/dev/disk", 9)) {   /* the raw node is far faster, and the volume must not be mounted */
+        char *um[] = { "diskutil", "unmountDisk", (char *)s, NULL };
+        run(um);
+        snprintf(dev, n, "/dev/r%s", s + 5);
+    } else snprintf(dev, n, "%s", s);
+#else
+    snprintf(dev, n, "%s", s);
+#endif
+#ifdef _WIN32
+    /* sending SCSI commands to a drive needs write access to its handle */
+    return open(dev, (a->raw ? _O_RDWR : _O_RDONLY) | O_BINARY);
+#else
+    return open(dev, O_RDONLY | O_BINARY);
+#endif
+}
+
+static void job_read(app_t *a) {
+    char dev[1100], why[200], iso[1100];
+    int fd = open_source(a, dev, sizeof dev);
+    if (fd < 0) {
+        int e = errno;
+        say(a, "Cannot open %s: %s%s", dev, strerror(e), e == EACCES || e == EPERM ? " (reading a disc needs root / administrator rights)" : "");
+        return;
+    }
+    long n = rescue_probe(&a->r, fd, a->raw, why, sizeof why);
+    if (n <= 0) { say(a, "%s", n < 0 ? why : "The source is empty"); close(fd); return; }
+    snprintf(iso, sizeof iso, "%s%crecovered.%s", a->outdir, SEP, a->r.ss == SS_RAW ? "bin" : "iso");
+    if (a->r.ss == SS_RAW) say(a, "Raw 2352-byte sectors: writing a .bin and a .cue");
+    if (rescue_open(&a->r, iso, n) == 0) rescue_read(&a->r, fd, a->give_up);
+    close(fd);
+}
+
+static void job_merge(app_t *a) {
+    char why[200], iso[1100];
+    int fd = open(a->job_path, O_RDONLY | O_BINARY);
+    if (fd < 0) { say(a, "Cannot open %s: %s", a->job_path, strerror(errno)); return; }
+    long n = rescue_probe(&a->r, fd, a->raw, why, sizeof why);
+    snprintf(iso, sizeof iso, "%s%crecovered.%s", a->outdir, SEP, a->r.ss == SS_RAW ? "bin" : "iso");
+    if (n > 0 && rescue_open(&a->r, iso, n) == 0) {
+        a->r.dev = 0;
+        long got = rescue_merge(&a->r, fd);
+        say(a, "Imported %ld sectors from %s", got, a->job_path);
+    } else if (n <= 0) say(a, "%s is empty", a->job_path);
+    close(fd);
+}
+
+static void worker(app_t *a) {
+    if (a->job) job_merge(a); else job_read(a);
+    rescue_close(&a->r);
+    a->ended = !a->r.stop && a->r.total > 0;
+    if (a->r.total > 0)
+        say(a, "%s: %ld of %ld sectors good, %ld not recovered", a->r.stop ? "Stopped" : "Finished", a->r.good, a->r.total, a->r.total - a->r.good);
+    if (a->ended && !a->job) {
+        struct stat st;
+        if (a->eject && !(stat(a->source, &st) == 0 && S_ISREG(st.st_mode))) app_tray(a->source, 1);
+        if (a->shutdown) power_off();
+    }
+    a->busy = 0;
+    if (a->on_done) a->on_done(a->ctx);
+}
+
+#ifdef _WIN32
+static unsigned __stdcall tmain(void *p) { worker(p); return 0; }
+static int spawn(app_t *a) { uintptr_t h = _beginthreadex(NULL, 0, tmain, a, 0, NULL); if (h) CloseHandle((HANDLE)h); return h ? 0 : -1; }
+#else
+static void *tmain(void *p) { worker(p); return NULL; }
+static int spawn(app_t *a) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, tmain, a)) return -1;
+    pthread_detach(t); return 0;
+}
+#endif
+
+static int launch(app_t *a, int job, const char *path) {
+    if (a->busy) return -1;
+    rescue_free(&a->r);   /* the GUI is not drawing the old map while it calls this */
+    a->r.out = -1; a->r.stop = 0; a->r.verbose = a->verbose; a->r.log = fwd; a->r.ctx = a;
+    a->job = job; snprintf(a->job_path, sizeof a->job_path, "%s", path ? path : "");
+    a->busy = 1;
+    if (spawn(a)) { a->busy = 0; return -1; }
+    return 0;
+}
+
+int app_start(app_t *a) {
+    if (!a->source[0]) { say(a, "Choose a source first"); return -1; }
+    return launch(a, 0, NULL);
+}
+int  app_import(app_t *a, const char *file) { return launch(a, 1, file); }
+void app_pause(app_t *a) { a->r.stop = 1; }
+void app_quit(app_t *a) { a->r.stop = 1; while (a->busy) sleep_ms(20); }
