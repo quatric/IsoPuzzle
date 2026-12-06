@@ -64,6 +64,23 @@ static void say(rescue_t *r, const char *fmt, ...) {
     if (r->log) r->log(r->ctx, b);
 }
 
+/* Verbose mode logs every sector. A disc has millions, so the lines are collected and handed to
+ * log in batches (every 64 lines, after each chunk, at once for a failure), one message per batch. */
+static void vflush(rescue_t *r) {
+    if (!r->vlen) return;
+    r->vbuf[r->vlen - 1] = 0;   /* the last newline */
+    if (r->log) r->log(r->ctx, r->vbuf);
+    r->vlen = r->vcount = 0;
+}
+static void vsay(rescue_t *r, int urgent, const char *fmt, ...) {
+    char l[96]; va_list a; int n;
+    va_start(a, fmt); n = vsnprintf(l, sizeof l, fmt, a); va_end(a);
+    if (n >= (int)sizeof l) n = (int)sizeof l - 1;
+    if (r->vlen + n + 2 > (int)sizeof r->vbuf) vflush(r);
+    memcpy(r->vbuf + r->vlen, l, n); r->vlen += n; r->vbuf[r->vlen++] = '\n';
+    if (urgent || ++r->vcount >= 64) vflush(r);
+}
+
 /* One raw 2352-byte sector run from a drive. Untested on real discs here: see the README. */
 static int cd_read(int fd, long lba, long cnt, unsigned char *b) {
 #ifdef __APPLE__
@@ -208,19 +225,24 @@ int rescue_read(rescue_t *r, int fd, int giveup) {
     for (long i = 0; i < n && !r->stop; i += r->chunk) {
         long c = n - i < r->chunk ? n - i : r->chunk; int todo = 0;
         for (long k = i; k < i + c; k++) todo |= r->map[k] == 0;
-        if (todo && get(r, fd, i, c, buf)) put(r, i, c, buf);
+        if (todo && get(r, fd, i, c, buf)) {
+            if (put(r, i, c, buf) && r->verbose) for (long k = i; k < i + c; k++) vsay(r, 0, "Sector %ld: OK", k);
+        } else if (todo && r->verbose) vsay(r, 1, "Sectors %ld-%ld: read failed, trying them one by one later", i, i + c - 1);
+        vflush(r);
         tick(r);
     }
     for (int pass = 1; !r->stop && r->good < n; pass++) {
         if (giveup && pass > giveup) { say(r, "Giving up after %d passes", giveup); break; }
-        say(r, "Pass %d: %ld sectors left", pass, n - r->good);
+        say(r, "Pass %d: %ld sectors left", pass, n - r->good);   /* each pass ends with vflush below */
         for (long k = 0; k < n && !r->stop; k++) {
             if (r->map[k] == 1) continue;
-            if (get(r, fd, k, 1, buf)) { if (put(r, k, 1, buf) && r->verbose) say(r, "sector %ld recovered", k); }
-            else { mark(r, k, 2); if (r->verbose) say(r, "sector %ld unreadable", k); }
+            if (get(r, fd, k, 1, buf)) { if (put(r, k, 1, buf) && r->verbose) vsay(r, 0, "Sector %ld: OK", k); }
+            else { mark(r, k, 2); if (r->verbose) vsay(r, 1, "Sector %ld: unreadable", k); }
             tick(r);
         }
+        vflush(r);
     }
+    vflush(r);
     free(buf);
     return !r->stop;
 }

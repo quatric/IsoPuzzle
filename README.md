@@ -18,6 +18,8 @@ pieces together).
   zeros for what they could not read.
 * **Pause / Start**: the map is saved next to the image as `<name>.iso.map` (one byte per
   sector: 0 not tried, 1 good, 2 unreadable) and is picked up again by the next run into the same folder.
+* **Live counts**: the line under the progress bar shows the sectors remaining, unreadable and total, updated as it reads.
+* **Verbose** logs every sector as it is read (`Sector 123: OK`, `Sector 124: unreadable`); Normal logs only the passes and the result.
 * **Disc detection**: put a disc in and the drive is filled into Source by itself (the windows check every
   couple of seconds while idle, and the Source list only shows drives that hold a disc).
 * **Finish Now**: ends the dump immediately, whatever the drive is doing, and keeps everything

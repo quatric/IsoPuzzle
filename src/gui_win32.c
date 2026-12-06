@@ -12,7 +12,7 @@ enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PA
 #define WM_DONE (WM_APP + 2)
 
 static app_t core;
-static HWND win, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
+static HWND win, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
 static HFONT font;
 static int verbose, give;
 
@@ -47,8 +47,10 @@ static void begin(int rc) {
     SetTimer(win, 1, 250, NULL);
 }
 static void refresh(void) {
-    char t[100]; double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
+    char t[160]; double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
     SendMessageA(bar, PBM_SETPOS, (int)pct, 0);
+    if (core.r.total) snprintf(t, sizeof t, "Remaining: %ld sectors   Unreadable: %ld   Total: %ld", core.r.total - core.r.good, core.r.bad, core.r.total); else t[0] = 0;
+    SetWindowTextA(stat, t);
     InvalidateRect(map, NULL, FALSE);
     snprintf(t, sizeof t, "IsoPuzzle - %.1f%% (%ld unreadable)", pct, core.r.bad);
     SetWindowTextA(win, t);
@@ -100,10 +102,14 @@ static void steppers(int id) {
     }
 }
 
-static void addlog(const char *s) {
+static void addlog(const char *s) {   /* s may hold several lines: verbose mode sends a batch */
+    char *b = malloc(strlen(s) * 2 + 3), *o = b;
     int len = GetWindowTextLengthA(logv);
-    SendMessageA(logv, EM_SETSEL, len, len); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)s);
-    SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)"\r\n");
+    for (; *s; s++) { if (*s == '\n') *o++ = '\r'; *o++ = *s; }
+    *o++ = '\r'; *o++ = '\n'; *o = 0;
+    if (len > 200000) { SendMessageA(logv, EM_SETSEL, 0, 100000); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)""); len = GetWindowTextLengthA(logv); }   /* verbose mode writes a line per sector */
+    SendMessageA(logv, EM_SETSEL, len, len); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)b);
+    free(b);
 }
 
 static void poll_disc(void) {   /* a disc was put in or taken out */
@@ -172,8 +178,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     startb = btn("Start", 22, 172, 58, ID_START); pauseb = btn("Pause", 84, 172, 58, ID_PAUSE); EnableWindow(pauseb, FALSE);
     finishb = btn("Finish Now", 146, 172, 82, ID_FINISH); EnableWindow(finishb, FALSE);
     btn("Exit", 232, 172, 68, ID_EXIT);
-    bar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 206, 290, 12, win, (HMENU)ID_BAR, inst, NULL);
-    logv = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 228, 290, 162, ID_LOG);
+    bar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 203, 290, 10, win, (HMENU)ID_BAR, inst, NULL);
+    stat = mk("STATIC", "", 0, 10, 215, 290, 15, 0);
+    logv = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 232, 290, 158, ID_LOG);
+    SendMessageA(logv, EM_LIMITTEXT, 1 << 20, 0);
     map = CreateWindowA("IsoMap", "", WS_CHILD | WS_VISIBLE, 323, 24, 139, 154, win, (HMENU)ID_MAP, inst, NULL);
     btn("+", 325, 212, 18, ID_LOGP); btn("-", 325, 232, 18, ID_LOGM);
     logl = mk("STATIC", "Normal", 0, 350, 222, 50, 18, 0); btn("Clear", 405, 218, 58, ID_CLEAR);

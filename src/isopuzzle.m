@@ -47,7 +47,7 @@
     NSWindow *win;
     FlipView *root;
     NSComboBox *src;
-    NSTextField *dirLabel, *logLbl, *giveLbl;
+    NSTextField *dirLabel, *logLbl, *giveLbl, *statLbl;
     NSTextView *logView;
     NSProgressIndicator *bar;
     MapView *grid;
@@ -128,10 +128,12 @@ static void on_done(void *ctx) {
     finishB = [self button:@"Finish Now" x:148 y:172 w:84 action:@selector(finishNow:)]; [finishB setEnabled:NO];
     [self button:@"Exit" x:236 y:172 w:64 action:@selector(exit:)];
 
-    bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 206, 290, 12)] autorelease];
+    bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 203, 290, 10)] autorelease];
     [bar setIndeterminate:NO]; [bar setMinValue:0]; [bar setMaxValue:100]; [root addSubview:bar];
 
-    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 228, 290, 162)] autorelease];
+    statLbl = [self label:@"" x:10 y:214 w:290];
+    [[statLbl cell] setControlSize:NSSmallControlSize]; [statLbl setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 232, 290, 158)] autorelease];
     [sv setHasVerticalScroller:YES]; [sv setBorderType:NSBezelBorder];
     logView = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 270, 162)] autorelease];
     [logView setEditable:NO]; [logView setVerticallyResizable:YES]; [logView setAutoresizingMask:NSViewWidthSizable];
@@ -192,6 +194,7 @@ static void on_done(void *ctx) {
 - (void)appendLog:(NSString *)s {
     NSDictionary *a = [NSDictionary dictionaryWithObjectsAndKeys:[NSFont userFixedPitchFontOfSize:10], NSFontAttributeName, [NSColor blackColor], NSForegroundColorAttributeName, nil];
     [[logView textStorage] appendAttributedString:[[[NSAttributedString alloc] initWithString:[s stringByAppendingString:@"\n"] attributes:a] autorelease]];
+    if ([[logView textStorage] length] > 120000) [[logView textStorage] deleteCharactersInRange:NSMakeRange(0, 60000)];   /* verbose mode writes a line per sector */
     [logView scrollRangeToVisible:NSMakeRange([[logView string] length], 0)];
 }
 - (void)clearLog:(id)s { [logView setString:@""]; }
@@ -244,6 +247,7 @@ static void on_done(void *ctx) {
 - (void)refresh {
     double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
     [bar setDoubleValue:pct]; [grid setNeedsDisplay:YES];
+    [statLbl setStringValue:core.r.total ? [NSString stringWithFormat:@"Remaining: %ld sectors   Unreadable: %ld   Total: %ld", core.r.total - core.r.good, core.r.bad, core.r.total] : @""];
     [win setTitle:[NSString stringWithFormat:@"IsoPuzzle - %.1f%% (%ld unreadable)", pct, core.r.bad]];
 }
 - (void)finished {

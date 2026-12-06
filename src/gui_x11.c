@@ -32,7 +32,7 @@ static Display *dpy; static Window win; static GC gc; static XFontStruct *fs;
 static unsigned long white, black, grey, red, green, yellow, light;
 static int focus = -1, verbose, give, quit;
 
-#define NL 11
+#define NL 10
 #define LW 46
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static char lines[300][LW + 1]; static int nlines;
@@ -40,7 +40,12 @@ static volatile int done_flag;
 
 static void on_log(void *c, const char *m) {
     (void)c; pthread_mutex_lock(&mu);
-    for (size_t i = 0; i < strlen(m) || i == 0; i += LW) { snprintf(lines[nlines % 300], LW + 1, "%.*s", LW, m + i); nlines++; if (!m[i]) break; }
+    for (const char *p = m; ; ) {   /* a message may hold several lines (verbose mode sends batches) */
+        size_t len = strcspn(p, "\n");
+        for (size_t i = 0; i < len || i == 0; i += LW) { snprintf(lines[nlines % 300], LW + 1, "%.*s", (int)(len - i < LW ? len - i : LW), p + i); nlines++; if (i + LW >= len) break; }
+        if (!p[len]) break;
+        p += len + 1;
+    }
     pthread_mutex_unlock(&mu);
 }
 static void on_done(void *c) { (void)c; done_flag = 1; }
@@ -86,15 +91,16 @@ static void draw(void) {
     text(350, 290, t);
 
     double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
-    box(10, 206, 290, 12, white); XSetForeground(dpy, gc, 0x2060D0); XFillRectangle(dpy, win, gc, 11, 207, (int)(288 * pct / 100), 10);
+    box(10, 203, 290, 10, white); XSetForeground(dpy, gc, 0x2060D0); XFillRectangle(dpy, win, gc, 11, 204, (int)(288 * pct / 100), 8);
+    if (core.r.total) { snprintf(t, sizeof t, "Remaining: %ld sectors  Unreadable: %ld  Total: %ld", core.r.total - core.r.good, core.r.bad, core.r.total); text(10, 225, t); }
     snprintf(t, sizeof t, "IsoPuzzle - %.1f%% (%ld unreadable)", pct, core.r.bad);
     XStoreName(dpy, win, t);
 
-    box(10, 228, 290, 162, white);
+    box(10, 232, 290, 158, white);
     pthread_mutex_lock(&mu);
     for (int i = 0; i < NL; i++) {
         int n = nlines - NL + i;
-        if (n >= 0) text(14, 244 + i * 14, lines[n % 300]);
+        if (n >= 0) text(14, 247 + i * 14, lines[n % 300]);
     }
     pthread_mutex_unlock(&mu);
 

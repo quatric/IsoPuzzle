@@ -20,6 +20,7 @@ typedef struct {
     int dev;       /* the input is a drive, not an image file */
     int chunk;     /* sectors per read in the fast first pass */
     char iso[1024], map_path[1100];
+    char vbuf[8192]; int vlen, vcount;   /* verbose lines waiting to be handed to log */
     time_t saved;
     void (*log)(void *ctx, const char *msg);
     void *ctx;

@@ -16,6 +16,11 @@
 #define SS SS_DATA
 
 static void quiet(void *c, const char *m) { (void)c; (void)m; }
+int vok, vbad;
+static void count_lines(void *c, const char *m) {   /* a message can hold a batch of lines */
+    (void)c;
+    for (const char *p = m; (p = strstr(p, "Sector ")); p++) { const char *e = strchr(p, ':'); if (e && !strncmp(e, ": OK", 4)) vok++; else if (e && !strncmp(e, ": unreadable", 12)) vbad++; }
+}
 
 static int same(const char *a, const char *b) {
     FILE *x = fopen(a, "rb"), *y = fopen(b, "rb"); int ok = x && y, c;
@@ -76,6 +81,17 @@ int main(void) {
         char cue[256]; FILE *c = fopen("build/t_rawout.cue", "r"); assert(c);
         size_t k = fread(cue, 1, sizeof cue - 1, c); cue[k] = 0; fclose(c);
         assert(strstr(cue, "FILE \"t_rawout.bin\" BINARY") && strstr(cue, "TRACK 01 AUDIO"));
+    }
+    /* verbose mode: one line per sector (batched), 130 OK and 4 unreadable in the short-source run above */
+    {
+        extern int vok, vbad;
+        remove("build/t_v.iso"); remove("build/t_v.iso.map");
+        rescue_t q; memset(&q, 0, sizeof q); q.log = count_lines; q.verbose = 1;
+        fd = open("build/t_short.img", O_RDONLY | O_BINARY_);
+        assert(rescue_probe(&q, fd, 0, why, sizeof why) == 130);
+        assert(rescue_open(&q, "build/t_v.iso", N) == 0 && rescue_read(&q, fd, 1));
+        rescue_close(&q); rescue_free(&q); close(fd);
+        assert(vok == 130 && vbad == 4);
     }
     /* the output name comes from the ISO 9660 volume label in sector 16 */
     {
