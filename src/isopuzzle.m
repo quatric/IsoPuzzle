@@ -76,12 +76,14 @@ static void on_done(void *ctx) {
     [root addSubview:l]; return l;
 }
 - (NSButton *)button:(NSString *)t x:(int)x y:(int)y w:(int)w action:(SEL)a {
-    NSButton *b = [[[NSButton alloc] initWithFrame:NSMakeRect(x, y, w, 24)] autorelease];
+    NSButton *b = [[[NSButton alloc] initWithFrame:NSMakeRect(x, y, w, 22)] autorelease];
+    [[b cell] setControlSize:NSSmallControlSize]; [b setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];   /* regular size cuts the labels off on 10.9 and older */
     [b setTitle:t]; [b setBezelStyle:NSRoundedBezelStyle]; [b setTarget:self]; [b setAction:a];
     [root addSubview:b]; return b;
 }
 - (NSButton *)check:(NSString *)t x:(int)x y:(int)y {
     NSButton *b = [[[NSButton alloc] initWithFrame:NSMakeRect(x, y, 130, 18)] autorelease];
+    [[b cell] setControlSize:NSSmallControlSize]; [b setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
     [b setButtonType:NSSwitchButton]; [b setTitle:t]; [root addSubview:b]; return b;
 }
 - (void)box:(NSString *)t x:(int)x y:(int)y w:(int)w h:(int)h {
@@ -114,17 +116,17 @@ static void on_done(void *ctx) {
 
     src = [[[NSComboBox alloc] initWithFrame:NSMakeRect(22, 34, 266, 24)] autorelease];
     [root addSubview:src];
-    [self button:@"Ld" x:22 y:68 w:34 action:@selector(load:)];
-    [self button:@"Ej" x:60 y:68 w:34 action:@selector(eject:)];
-    [self button:@"Import File" x:212 y:68 w:80 action:@selector(importFile:)];
-    dirLabel = [self label:[NSString stringWithUTF8String:core.outdir] x:22 y:120 w:185];
+    [self button:@"Ld" x:22 y:68 w:40 action:@selector(load:)];
+    [self button:@"Ej" x:66 y:68 w:40 action:@selector(eject:)];
+    [self button:@"Import File" x:196 y:68 w:96 action:@selector(importFile:)];
+    dirLabel = [self label:[NSString stringWithUTF8String:core.outdir] x:22 y:118 w:196];
     [[dirLabel cell] setLineBreakMode:NSLineBreakByTruncatingMiddle];
-    [self button:@"Change" x:212 y:123 w:80 action:@selector(changeDir:)];
+    [self button:@"Change" x:224 y:114 w:68 action:@selector(changeDir:)];
     rawC = [self check:@"Audio / VCD / SVCD (raw 2352)" x:22 y:138]; [rawC setFrame:NSMakeRect(22, 138, 270, 18)];
-    startB = [self button:@"Start" x:22 y:172 w:58 action:@selector(start:)];
-    pauseB = [self button:@"Pause" x:84 y:172 w:58 action:@selector(pause:)]; [pauseB setEnabled:NO];
-    finishB = [self button:@"Finish Now" x:146 y:172 w:82 action:@selector(finishNow:)]; [finishB setEnabled:NO];
-    [self button:@"Exit" x:232 y:172 w:68 action:@selector(exit:)];
+    startB = [self button:@"Start" x:22 y:172 w:56 action:@selector(start:)];
+    pauseB = [self button:@"Pause" x:82 y:172 w:62 action:@selector(pause:)]; [pauseB setEnabled:NO];
+    finishB = [self button:@"Finish Now" x:148 y:172 w:84 action:@selector(finishNow:)]; [finishB setEnabled:NO];
+    [self button:@"Exit" x:236 y:172 w:64 action:@selector(exit:)];
 
     bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 206, 290, 12)] autorelease];
     [bar setIndeterminate:NO]; [bar setMinValue:0]; [bar setMaxValue:100]; [root addSubview:bar];
@@ -142,7 +144,7 @@ static void on_done(void *ctx) {
 
     logStep = [self stepper:325 y:214 max:1];
     logLbl = [self label:@"Normal" x:348 y:217 w:60];
-    [self button:@"Clear" x:405 y:212 w:58 action:@selector(clearLog:)];
+    [self button:@"Clear" x:402 y:212 w:62 action:@selector(clearLog:)];
     giveStep = [self stepper:325 y:278 max:20];
     giveLbl = [self label:@"Never" x:348 y:281 w:112];
     ejectC = [self check:@"Eject" x:325 y:340];
