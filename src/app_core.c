@@ -14,7 +14,10 @@
 #include <process.h>
 #include <windows.h>
 #include <winioctl.h>
+#include "aspi.h"
 #define SEP '\\'
+static int is9x(void) { return (GetVersion() & 0x80000000UL) != 0; }   /* Windows 98 / Me */
+static void close_src(int fd) { if (fd < ASPI_FD) close(fd); }
 static void sleep_ms(int ms) { Sleep(ms); }
 static int run(char *const argv[]) { return (int)_spawnvp(_P_WAIT, argv[0], (const char *const *)argv); }
 #else
@@ -27,6 +30,7 @@ static int run(char *const argv[]) { return (int)_spawnvp(_P_WAIT, argv[0], (con
 #endif
 #define SEP '/'
 #define O_BINARY 0
+static void close_src(int fd) { close(fd); }
 static void sleep_ms(int ms) { usleep(ms * 1000); }
 static int run(char *const argv[]) {   /* no shell, and fork+exec works back to Mac OS X 10.3 */
     int st; pid_t p = fork();
@@ -55,6 +59,7 @@ void app_init(app_t *a, void (*on_log)(void *, const char *), void (*on_done)(vo
 int app_drives(char (*out)[64], int max) {
     int n = 0;
 #if defined(_WIN32)
+    if (is9x()) return aspi_list(out, max, 1);
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26 && n < max; i++) {
         char root[4] = { 'A' + i, ':', '\\', 0 };
@@ -100,6 +105,7 @@ int app_disc_event(app_t *a, char out[64]) {
 
 void app_tray(const char *dev, int eject) {
 #if defined(_WIN32)
+    if (aspi_name(dev) || is9x()) { aspi_tray(dev, eject); return; }
     char p[16]; snprintf(p, sizeof p, "\\\\.\\%c:", dev[0]);
     HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     DWORD got;
@@ -121,6 +127,7 @@ void app_tray(const char *dev, int eject) {
 static void power_off(void) {
 #if defined(_WIN32)
     char *c[] = { "shutdown", "/s", "/t", "10", NULL };
+    if (is9x()) { ExitWindowsEx(EWX_SHUTDOWN, 0); return; }   /* no shutdown.exe before XP */
 #elif defined(__APPLE__)
     char *c[] = { "osascript", "-e", "tell application \"System Events\" to shut down", NULL };
 #else
@@ -134,7 +141,11 @@ static void power_off(void) {
 static int open_source(app_t *a, char *dev, size_t n) {
     const char *s = a->source;
 #if defined(_WIN32)
-    if (isalpha((unsigned char)s[0]) && (!s[1] || (s[1] == ':' && !s[2])))
+    int letter = isalpha((unsigned char)s[0]) && (!s[1] || (s[1] == ':' && !s[2]));
+    aspi_set_error("");
+    if (aspi_name(s)) { snprintf(dev, n, "%s", s); return aspi_open(s); }
+    if (letter && is9x()) { snprintf(dev, n, "%s", s); aspi_set_error("Windows 98 and Me read discs through ASPI: pick the drive from the Source list (A0:T1:L0 style)"); return -1; }
+    if (letter)
         snprintf(dev, n, "\\\\.\\%c:", s[0]);
     else snprintf(dev, n, "%s", s);
 #elif defined(__APPLE__)
@@ -159,21 +170,24 @@ static void job_read(app_t *a) {
     int fd = open_source(a, dev, sizeof dev);
     if (fd < 0) {
         int e = errno;
+#ifdef _WIN32
+        if (aspi_error()[0]) { say(a, "%s", aspi_error()); return; }
+#endif
         say(a, "Cannot open %s: %s%s", dev, strerror(e), e == EACCES || e == EPERM ? " (reading a disc needs root / administrator rights)" : "");
         return;
     }
     long n = rescue_probe(&a->r, fd, a->raw, why, sizeof why);
-    if (n <= 0) { say(a, "%s", n < 0 ? why : "The source is empty"); close(fd); return; }
+    if (n <= 0) { say(a, "%s", n < 0 ? why : "The source is empty"); close_src(fd); return; }
     rescue_label(&a->r, fd, name, sizeof name);
     snprintf(iso, sizeof iso, "%s%c%s.%s", a->outdir, SEP, name, a->r.ss == SS_RAW ? "bin" : "iso");
     say(a, "Writing %s", iso);
     if (a->r.ss == SS_RAW) say(a, "Raw 2352-byte sectors: writing a .bin and a .cue");
     if (rescue_open(&a->r, iso, n) == 0) rescue_read(&a->r, fd, a->give_up);
-    close(fd);
+    close_src(fd);
 }
 
 static void job_merge(app_t *a) {
-    char why[200], iso[1100], name[64];
+    char why[200], iso[1100], name[64] = "recovered";
     int fd = open(a->job_path, O_RDONLY | O_BINARY);
     if (fd < 0) { say(a, "Cannot open %s: %s", a->job_path, strerror(errno)); return; }
     long n = rescue_probe(&a->r, fd, a->raw, why, sizeof why);
@@ -192,7 +206,7 @@ static void worker(app_t *a) {
     rescue_close(&a->r);
     a->ended = !a->r.stop && a->r.total > 0;
     if (a->r.total > 0)
-        say(a, "%s: %ld of %ld sectors good, %ld not recovered", a->r.stop ? "Stopped" : "Finished", a->r.good, a->r.total, a->r.total - a->r.good);
+        say(a, "%s: %ld of %ld sectors good, %ld needed recovery", a->r.stop ? "Stopped" : "Finished", a->r.good, a->r.total, a->r.total - a->r.good);
     if (a->ended && !a->job) {
         struct stat st;
         if (a->eject && !(stat(a->source, &st) == 0 && S_ISREG(st.st_mode))) app_tray(a->source, 1);

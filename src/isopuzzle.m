@@ -131,9 +131,9 @@ static void on_done(void *ctx) {
     bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 203, 290, 10)] autorelease];
     [bar setIndeterminate:NO]; [bar setMinValue:0]; [bar setMaxValue:100]; [root addSubview:bar];
 
-    statLbl = [self label:@"" x:10 y:214 w:290];
+    statLbl = [self label:@"" x:10 y:213 w:290]; [statLbl setFrame:NSMakeRect(10, 213, 290, 30)];   /* two lines: one line was wider than the box */
     [[statLbl cell] setControlSize:NSSmallControlSize]; [statLbl setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
-    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 232, 290, 158)] autorelease];
+    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 246, 290, 144)] autorelease];
     [sv setHasVerticalScroller:YES]; [sv setBorderType:NSBezelBorder];
     logView = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 270, 162)] autorelease];
     [logView setEditable:NO]; [logView setVerticallyResizable:YES]; [logView setAutoresizingMask:NSViewWidthSizable];
@@ -247,7 +247,7 @@ static void on_done(void *ctx) {
 - (void)refresh {
     double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
     [bar setDoubleValue:pct]; [grid setNeedsDisplay:YES];
-    [statLbl setStringValue:core.r.total ? [NSString stringWithFormat:@"Remaining: %ld sectors   Unreadable: %ld   Total: %ld", core.r.total - core.r.good, core.r.bad, core.r.total] : @""];
+    [statLbl setStringValue:core.r.total ? [NSString stringWithFormat:@"Remaining: %ld of %ld sectors\nUnreadable: %ld", core.r.total - core.r.good, core.r.total, core.r.bad] : @""];
     [win setTitle:[NSString stringWithFormat:@"IsoPuzzle - %.1f%% (%ld unreadable)", pct, core.r.bad]];
 }
 - (void)finished {

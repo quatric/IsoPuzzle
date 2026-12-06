@@ -48,8 +48,19 @@ Builds are on the [Releases](https://github.com/quatric/IsoPuzzle/releases) page
 | --- | --- |
 | `IsoPuzzle-macos-universal-app.zip` | macOS 10.9 and later, Intel and Apple silicon |
 | `IsoPuzzle-macos-legacy-ppc-i386-app.zip` | Mac OS X 10.3 to 10.8, PowerPC and Intel (IsoPuzzle Legacy) |
-| `IsoPuzzle-windows-x86_64.zip`, `-x86.zip` | Windows XP and later |
+| `IsoPuzzle-windows-x86.zip` | Windows 98 and later (32-bit) |
+| `IsoPuzzle-windows-x86_64.zip` | Windows XP x64 and later |
 | `IsoPuzzle-linux-x86_64.tar.gz`, `-aarch64.tar.gz` | Linux with X11 (`libX11.so.6`) |
+
+### Windows 98 and Me
+
+The x86 build runs on Windows 98, Me and everything after. Those two cannot open a drive or send it SCSI
+commands themselves, so there the drives are read through an ASPI layer (`wnaspi32.dll`, as the original
+IsoPuzzle did; one comes with many CD-ROM and SCSI drivers, or install Adaptec's). The Source list then
+shows the drives as `A0:T1:L0` (adapter, target, LUN), and Ld, Ej, disc detection and shutdown work through
+ASPI and the Windows 98 shutdown call. Image files work as everywhere. Windows 98 can only write files below
+4 GB on FAT32, so a DVD image that big needs another disk. CI checks every build against the list of
+calls Windows 98 does not have (`scripts/check-win9x.sh`); it has not been run on real Windows 98 hardware.
 
 ## Building
 

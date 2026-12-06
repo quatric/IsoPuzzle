@@ -65,6 +65,8 @@ jobs:
           for f in dist/windows-*/IsoPuzzle.exe; do
             ! grep -aqiE 'api-ms-win-crt|ucrtbase' "$f"
           done
+      - name: Check Windows 98 compatibility (x86 build: nothing the 9x kernel and msvcrt lack)
+        run: scripts/check-win9x.sh dist/windows-x86/IsoPuzzle.exe
       - name: Package
         run: |
           mkdir out

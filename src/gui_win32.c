@@ -49,7 +49,7 @@ static void begin(int rc) {
 static void refresh(void) {
     char t[160]; double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
     SendMessageA(bar, PBM_SETPOS, (int)pct, 0);
-    if (core.r.total) snprintf(t, sizeof t, "Remaining: %ld sectors   Unreadable: %ld   Total: %ld", core.r.total - core.r.good, core.r.bad, core.r.total); else t[0] = 0;
+    if (core.r.total) snprintf(t, sizeof t, "Remaining: %ld of %ld sectors\r\nUnreadable: %ld", core.r.total - core.r.good, core.r.total, core.r.bad); else t[0] = 0;
     SetWindowTextA(stat, t);
     InvalidateRect(map, NULL, FALSE);
     snprintf(t, sizeof t, "IsoPuzzle - %.1f%% (%ld unreadable)", pct, core.r.bad);
@@ -86,7 +86,7 @@ static int pick_file(char *out) {
     return GetOpenFileNameA(&o);
 }
 static void pick_dir(void) {
-    BROWSEINFOA b; memset(&b, 0, sizeof b); b.hwndOwner = win; b.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    BROWSEINFOA b; memset(&b, 0, sizeof b); b.hwndOwner = win; b.ulFlags = BIF_RETURNONLYFSDIRS;
     LPITEMIDLIST id = SHBrowseForFolderA(&b);
     if (id) { SHGetPathFromIDListA(id, core.outdir); CoTaskMemFree(id); SetWindowTextA(dirl, core.outdir); }
 }
@@ -107,7 +107,7 @@ static void addlog(const char *s) {   /* s may hold several lines: verbose mode 
     int len = GetWindowTextLengthA(logv);
     for (; *s; s++) { if (*s == '\n') *o++ = '\r'; *o++ = *s; }
     *o++ = '\r'; *o++ = '\n'; *o = 0;
-    if (len > 200000) { SendMessageA(logv, EM_SETSEL, 0, 100000); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)""); len = GetWindowTextLengthA(logv); }   /* verbose mode writes a line per sector */
+    if (len > 50000) { SendMessageA(logv, EM_SETSEL, 0, 25000); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)""); len = GetWindowTextLengthA(logv); }   /* verbose mode writes a line per sector */
     SendMessageA(logv, EM_SETSEL, len, len); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)b);
     free(b);
 }
@@ -179,8 +179,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     finishb = btn("Finish Now", 146, 172, 82, ID_FINISH); EnableWindow(finishb, FALSE);
     btn("Exit", 232, 172, 68, ID_EXIT);
     bar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 203, 290, 10, win, (HMENU)ID_BAR, inst, NULL);
-    stat = mk("STATIC", "", 0, 10, 215, 290, 15, 0);
-    logv = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 232, 290, 158, ID_LOG);
+    stat = mk("STATIC", "", 0, 10, 215, 290, 30, 0);
+    logv = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 246, 290, 144, ID_LOG);
     SendMessageA(logv, EM_LIMITTEXT, 1 << 20, 0);
     map = CreateWindowA("IsoMap", "", WS_CHILD | WS_VISIBLE, 323, 24, 139, 154, win, (HMENU)ID_MAP, inst, NULL);
     btn("+", 325, 212, 18, ID_LOGP); btn("-", 325, 232, 18, ID_LOGM);

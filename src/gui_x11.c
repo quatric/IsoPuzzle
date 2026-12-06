@@ -92,15 +92,18 @@ static void draw(void) {
 
     double pct = core.r.total ? 100.0 * core.r.good / core.r.total : 0;
     box(10, 203, 290, 10, white); XSetForeground(dpy, gc, 0x2060D0); XFillRectangle(dpy, win, gc, 11, 204, (int)(288 * pct / 100), 8);
-    if (core.r.total) { snprintf(t, sizeof t, "Remaining: %ld sectors  Unreadable: %ld  Total: %ld", core.r.total - core.r.good, core.r.bad, core.r.total); text(10, 225, t); }
+    if (core.r.total) {
+        snprintf(t, sizeof t, "Remaining: %ld of %ld sectors", core.r.total - core.r.good, core.r.total); text(10, 225, t);
+        snprintf(t, sizeof t, "Unreadable: %ld", core.r.bad); text(10, 237, t);
+    }
     snprintf(t, sizeof t, "IsoPuzzle - %.1f%% (%ld unreadable)", pct, core.r.bad);
     XStoreName(dpy, win, t);
 
-    box(10, 232, 290, 158, white);
+    box(10, 244, 290, 146, white);
     pthread_mutex_lock(&mu);
     for (int i = 0; i < NL; i++) {
         int n = nlines - NL + i;
-        if (n >= 0) text(14, 247 + i * 14, lines[n % 300]);
+        if (n >= 0) text(14, 259 + i * 14, lines[n % 300]);
     }
     pthread_mutex_unlock(&mu);
 

@@ -25,15 +25,15 @@ linux)
 windows)
   for arch in x86_64 x86; do
     case $arch in
-    x86_64) cc=${WIN_CC_x86_64:-x86_64-w64-mingw32-gcc-posix}; xpver=2 ;;
-    x86)    cc=${WIN_CC_x86:-i686-w64-mingw32-gcc-posix};      xpver=1 ;;
+    x86_64) cc=${WIN_CC_x86_64:-x86_64-w64-mingw32-gcc-posix}; osv=5; osm=2 ;;
+    x86)    cc=${WIN_CC_x86:-i686-w64-mingw32-gcc-posix};      osv=4; osm=0 ;;   # 4.0: Windows 98, Me and later
     esac
     d=$OUT/windows-$arch; mkdir -p "$d"
-    # Windows XP (5.1; XP x64 is 5.2) only loads a binary that asks for no more than that
-    $cc $COMMON $V src/gui_win32.c src/app_core.c src/rescue.c -static -mwindows \
-        -Wl,--major-os-version=5,--minor-os-version=$xpver,--major-subsystem-version=5,--minor-subsystem-version=$xpver \
+    # an old Windows only loads a binary that asks for no more than it is: 98 and Me are 4.x, XP 5.1, XP x64 5.2
+    $cc $COMMON $V src/gui_win32.c src/app_core.c src/rescue.c src/aspi.c -static -mwindows \
+        -Wl,--major-os-version=$osv,--minor-os-version=$osm,--major-subsystem-version=$osv,--minor-subsystem-version=$osm \
         -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32 -o "$d/IsoPuzzle.exe"
-    $cc $COMMON tests/test_rescue.c src/rescue.c -static -o "build/test_rescue-$arch.exe"
+    $cc $COMMON tests/test_rescue.c src/rescue.c src/aspi.c -static -o "build/test_rescue-$arch.exe"
   done
   ;;
 *) echo "usage: $0 linux|windows" >&2; exit 1 ;;

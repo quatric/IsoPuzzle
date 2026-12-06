@@ -16,16 +16,32 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <ntddscsi.h>
-/* one worker thread owns each descriptor, so seek+read is as good as pread here */
-static long long rd(int fd, void *b, size_t n, long long off) { return _lseeki64(fd, off, SEEK_SET) < 0 ? -1 : _read(fd, b, (unsigned)n); }
-static long long wr(int fd, const void *b, size_t n, long long off) { return _lseeki64(fd, off, SEEK_SET) < 0 ? -1 : _write(fd, b, (unsigned)n); }
-static void grow(int fd, long long size) {
-    LARGE_INTEGER p; p.QuadPart = size;
-    SetFilePointerEx((HANDLE)_get_osfhandle(fd), p, NULL, FILE_BEGIN); SetEndOfFile((HANDLE)_get_osfhandle(fd));
+#include "aspi.h"
+/* Plain Win32 file calls with the 64-bit offset given to SetFilePointer, so the program also starts on
+ * Windows 98 (no SetFilePointerEx there, and older C runtimes lack the _i64 file functions).
+ * One worker thread owns each descriptor, so seek+read is as good as pread here. */
+static int seek_to(HANDLE h, long long off) {
+    LONG hi = (LONG)(off >> 32);
+    return SetFilePointer(h, (LONG)off, &hi, FILE_BEGIN) != INVALID_SET_FILE_POINTER || GetLastError() == NO_ERROR;
+}
+static long long rd(int fd, void *b, size_t n, long long off) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd); DWORD got;
+    return seek_to(h, off) && ReadFile(h, b, (DWORD)n, &got, NULL) ? (long long)got : -1;
+}
+static long long wr(int fd, const void *b, size_t n, long long off) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd); DWORD got;
+    return seek_to(h, off) && WriteFile(h, b, (DWORD)n, &got, NULL) ? (long long)got : -1;
+}
+static int grow(int fd, long long size) { HANDLE h = (HANDLE)_get_osfhandle(fd); return seek_to(h, size) && SetEndOfFile(h) ? 0 : -1; }
+static long long fsize(int fd) {
+    DWORD hi = 0, lo = GetFileSize((HANDLE)_get_osfhandle(fd), &hi);
+    return lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR ? -1 : ((long long)hi << 32) | lo;
 }
 /* a SCSI command to the drive; data comes back in buf */
 static int scsi(int fd, const unsigned char *cdb, int cl, void *buf, long len) {
-    SCSI_PASS_THROUGH_DIRECT s; DWORD got; memset(&s, 0, sizeof s);
+    SCSI_PASS_THROUGH_DIRECT s; DWORD got;
+    if (fd >= ASPI_FD) return aspi_exec(fd, cdb, cl, buf, len, 1);   /* Windows 98 / Me */
+    memset(&s, 0, sizeof s);
     s.Length = sizeof s; s.CdbLength = (UCHAR)cl; s.DataIn = SCSI_IOCTL_DATA_IN; s.DataTransferLength = len;
     s.TimeOutValue = 30; s.DataBuffer = buf; memcpy(s.Cdb, cdb, cl);
     return DeviceIoControl((HANDLE)_get_osfhandle(fd), IOCTL_SCSI_PASS_THROUGH_DIRECT, &s, sizeof s, &s, sizeof s, &got, NULL) && s.ScsiStatus == 0;
@@ -40,7 +56,8 @@ static long long wr(int fd, const void *b, size_t n, long long off) { return lse
 static long long rd(int fd, void *b, size_t n, long long off) { return pread(fd, b, n, off); }
 static long long wr(int fd, const void *b, size_t n, long long off) { return pwrite(fd, b, n, off); }
 #endif
-static void grow(int fd, long long size) { if (ftruncate(fd, size)) {} }
+static int grow(int fd, long long size) { return ftruncate(fd, size); }
+static long long fsize(int fd) { struct stat st; return fstat(fd, &st) ? -1 : (long long)st.st_size; }
 #ifdef __APPLE__
 #include <sys/disk.h>
 #include <IOKit/storage/IOCDTypes.h>
@@ -108,13 +125,13 @@ long rescue_probe(rescue_t *r, int fd, int raw, char *why, size_t n) {
 #ifdef _WIN32
     unsigned char cap[8], cdb[10] = { 0x25 };
     GET_LENGTH_INFORMATION li; DWORD got;
-    (void)why; (void)n;
-    if (raw && scsi(fd, cdb, 10, cap, 8)) { r->dev = 1; r->chunk = 16; return (((long)cap[0] << 24) | (cap[1] << 16) | (cap[2] << 8) | cap[3]) + 1; }
+    r->chunk = raw || fd >= ASPI_FD ? 16 : 64;   /* ASPI layers on old Windows take small transfers */
+    if ((raw || fd >= ASPI_FD) && scsi(fd, cdb, 10, cap, 8)) { r->dev = 1; return (((long)cap[0] << 24) | (cap[1] << 16) | (cap[2] << 8) | cap[3]) + 1; }
+    if (fd >= ASPI_FD) { snprintf(why, n, "the drive did not answer READ CAPACITY (is a disc in it?)"); return -1; }
     if (DeviceIoControl((HANDLE)_get_osfhandle(fd), IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &li, sizeof li, &got, NULL)) {
-        r->dev = 1; r->chunk = raw ? 16 : 64; return (long)(li.Length.QuadPart / SS_DATA);
+        r->dev = 1; return (long)(li.Length.QuadPart / SS_DATA);
     }
-    r->chunk = raw ? 16 : 64;
-    return (long)(_filelengthi64(fd) / r->ss);       /* an image file */
+    return (long)(fsize(fd) / r->ss);       /* an image file */
 #else
     struct stat st;
     fstat(fd, &st);
@@ -155,12 +172,15 @@ int rescue_open(rescue_t *r, const char *iso, long n) {
     snprintf(r->map_path, sizeof r->map_path, "%s.map", iso);
     r->out = open(iso, O_RDWR | O_CREAT | O_BINARY, 0644);
     if (r->out < 0) { say(r, "Cannot create %s: %s", iso, strerror(errno)); return -1; }
-    fstat(r->out, &st);
-    if (st.st_size && st.st_size != (off_t)n * r->ss) {
+    long long cur = fsize(r->out);
+    if (cur > 0 && cur != (long long)n * r->ss) {
         say(r, "%s exists with a different size; move it away or pick another folder", iso);
         close(r->out); r->out = -1; return -1;
     }
-    grow(r->out, (long long)n * r->ss);   /* unread sectors read back as zeros */
+    if (grow(r->out, (long long)n * r->ss)) {   /* unread sectors read back as zeros */
+        say(r, "Cannot make %s %lld MB long: the disk is full, or its file system does not allow a file that big (FAT32 stops at 4 GB)", iso, (long long)n * r->ss >> 20);
+        close(r->out); r->out = -1; return -1;
+    }
     r->map = calloc(n, 1);
     r->good = r->bad = 0;
     if (stat(r->map_path, &st) == 0 && st.st_size == n && (f = fopen(r->map_path, "rb"))) {
@@ -187,7 +207,19 @@ static int put(rescue_t *r, long i, long c, const unsigned char *b) {
     return 1;
 }
 
+#ifdef _WIN32
+/* READ(10) for a data disc through ASPI */
+static int cd_read10(int fd, long lba, long cnt, unsigned char *b) {
+    unsigned char cdb[10] = { 0x28, 0, (unsigned char)(lba >> 24), (unsigned char)(lba >> 16), (unsigned char)(lba >> 8), (unsigned char)lba,
+                              0, (unsigned char)(cnt >> 8), (unsigned char)cnt, 0 };
+    return scsi(fd, cdb, 10, b, cnt * SS_DATA);
+}
+#endif
+
 static int get(rescue_t *r, int fd, long i, long c, unsigned char *b) {
+#ifdef _WIN32
+    if (fd >= ASPI_FD && !r->raw) return cd_read10(fd, i, c, b);
+#endif
     if (r->raw && r->dev) return cd_read(fd, i, c, b);
     return rd(fd, b, c * r->ss, (long long)i * r->ss) == (long long)c * r->ss;
 }
