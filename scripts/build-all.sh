@@ -20,6 +20,7 @@ linux)
   d=$OUT/linux-$(uname -m); mkdir -p "$d"
   ${CC:-gcc} $COMMON $V src/gui_x11.c src/app_core.c src/rescue.c -lX11 -lpthread -o "$d/IsoPuzzle"
   ${CC:-gcc} $COMMON tests/test_rescue.c src/rescue.c -o build/test_rescue && build/test_rescue
+  ${CC:-gcc} $COMMON tests/test_finish.c src/app_core.c src/rescue.c -lpthread -o build/test_finish && build/test_finish
   ;;
 windows)
   for arch in x86_64 x86; do

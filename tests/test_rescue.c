@@ -77,6 +77,38 @@ int main(void) {
         size_t k = fread(cue, 1, sizeof cue - 1, c); cue[k] = 0; fclose(c);
         assert(strstr(cue, "FILE \"t_rawout.bin\" BINARY") && strstr(cue, "TRACK 01 AUDIO"));
     }
+    /* the output name comes from the ISO 9660 volume label in sector 16 */
+    {
+        unsigned char b[SS_RAW]; char name[64]; rescue_t q; memset(&q, 0, sizeof q); q.log = quiet;
+        FILE *f = fopen("build/t_lbl.img", "wb");
+        for (int s = 0; s < 20; s++) {
+            memset(b, 0, SS_DATA);
+            if (s == 16) { b[0] = 1; memcpy(b + 1, "CD001", 5); memset(b + 40, ' ', 32); memcpy(b + 40, "My Disc: Vol.1", 14); }
+            fwrite(b, 1, SS_DATA, f);
+        }
+        fclose(f);
+        fd = open("build/t_lbl.img", O_RDONLY | O_BINARY_);
+        assert(rescue_probe(&q, fd, 0, why, sizeof why) == 20);
+        rescue_label(&q, fd, name, sizeof name); assert(!strcmp(name, "My_Disc__Vol.1"));
+        close(fd);
+        /* raw 2352-byte sectors: mode 1 header, label 16 bytes in */
+        f = fopen("build/t_lbl_raw.bin", "wb");
+        for (int s = 0; s < 20; s++) {
+            memset(b, 0, SS_RAW);
+            if (s == 16) { b[1] = 0xFF; b[2] = 0xFF; b[3] = 0xFF; b[9] = 0xFF; b[10] = 0xFF; b[15] = 1; b[16] = 1; memcpy(b + 17, "CD001", 5); memset(b + 56, ' ', 32); memcpy(b + 56, "VIDEO_CD", 8); }
+            fwrite(b, 1, SS_RAW, f);
+        }
+        fclose(f);
+        fd = open("build/t_lbl_raw.bin", O_RDONLY | O_BINARY_);
+        assert(rescue_probe(&q, fd, 1, why, sizeof why) == 20);
+        rescue_label(&q, fd, name, sizeof name); assert(!strcmp(name, "VIDEO_CD"));
+        close(fd);
+        /* no label (an image of zeros, a short file): the fallback name */
+        fd = open("build/t_short.img", O_RDONLY | O_BINARY_);
+        rescue_probe(&q, fd, 0, why, sizeof why);
+        rescue_label(&q, fd, name, sizeof name); assert(!strcmp(name, "recovered"));
+        close(fd);
+    }
     puts("test_rescue ok");
     return 0;
 }

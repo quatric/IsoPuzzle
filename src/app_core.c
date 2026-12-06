@@ -20,6 +20,10 @@ static int run(char *const argv[]) { return (int)_spawnvp(_P_WAIT, argv[0], (con
 #include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/cdrom.h>
+#include <sys/ioctl.h>
+#endif
 #define SEP '/'
 #define O_BINARY 0
 static void sleep_ms(int ms) { usleep(ms * 1000); }
@@ -53,7 +57,13 @@ int app_drives(char (*out)[64], int max) {
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26 && n < max; i++) {
         char root[4] = { 'A' + i, ':', '\\', 0 };
-        if ((mask >> i & 1) && GetDriveTypeA(root) == DRIVE_CDROM) snprintf(out[n++], 64, "%c:", 'A' + i);
+        if ((mask >> i & 1) && GetDriveTypeA(root) == DRIVE_CDROM) {
+            char p[8] = { '\\', '\\', '.', '\\', 'A' + i, ':', 0 }; DWORD got;
+            HANDLE h = CreateFileA(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            if (DeviceIoControl(h, IOCTL_STORAGE_CHECK_VERIFY, NULL, 0, NULL, 0, &got, NULL)) snprintf(out[n++], 64, "%c:", 'A' + i);   /* succeeds only with a disc in */
+            CloseHandle(h);
+        }
     }
 #elif defined(__APPLE__)
     char line[256]; FILE *f = popen("drutil status 2>/dev/null", "r");
@@ -66,10 +76,25 @@ int app_drives(char (*out)[64], int max) {
 #else
     for (int i = 0; i < 8 && n < max; i++) {
         char p[32]; snprintf(p, sizeof p, "/dev/sr%d", i);
-        if (access(p, F_OK) == 0) snprintf(out[n++], 64, "%s", p);
+        int fd = open(p, O_RDONLY | O_NONBLOCK);   /* no medium is read here; O_NONBLOCK just asks the drive */
+        if (fd < 0) continue;
+        if (ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT) == CDS_DISC_OK) snprintf(out[n++], 64, "%s", p);
+        close(fd);
     }
 #endif
     return n;
+}
+
+int app_disc_event(app_t *a, char out[64]) {
+    char cur[8][64]; int n = app_drives(cur, 8), ev = 0;
+    for (int i = 0; i < n && !ev && a->polled; i++) {
+        int known = 0;
+        for (int j = 0; j < a->nseen; j++) known |= !strcmp(cur[i], a->seen[j]);
+        if (!known) { snprintf(out, 64, "%.63s", cur[i]); ev = 1; }
+    }
+    if (!ev && a->polled && n == 0 && a->nseen > 0) { snprintf(out, 64, "%.63s", a->seen[0]); ev = -1; }
+    memcpy(a->seen, cur, sizeof cur); a->nseen = n; a->polled = 1;   /* the first call only learns what is there */
+    return ev;
 }
 
 void app_tray(const char *dev, int eject) {
@@ -129,7 +154,7 @@ static int open_source(app_t *a, char *dev, size_t n) {
 }
 
 static void job_read(app_t *a) {
-    char dev[1100], why[200], iso[1100];
+    char dev[1100], why[200], iso[1100], name[64];
     int fd = open_source(a, dev, sizeof dev);
     if (fd < 0) {
         int e = errno;
@@ -138,18 +163,21 @@ static void job_read(app_t *a) {
     }
     long n = rescue_probe(&a->r, fd, a->raw, why, sizeof why);
     if (n <= 0) { say(a, "%s", n < 0 ? why : "The source is empty"); close(fd); return; }
-    snprintf(iso, sizeof iso, "%s%crecovered.%s", a->outdir, SEP, a->r.ss == SS_RAW ? "bin" : "iso");
+    rescue_label(&a->r, fd, name, sizeof name);
+    snprintf(iso, sizeof iso, "%s%c%s.%s", a->outdir, SEP, name, a->r.ss == SS_RAW ? "bin" : "iso");
+    say(a, "Writing %s", iso);
     if (a->r.ss == SS_RAW) say(a, "Raw 2352-byte sectors: writing a .bin and a .cue");
     if (rescue_open(&a->r, iso, n) == 0) rescue_read(&a->r, fd, a->give_up);
     close(fd);
 }
 
 static void job_merge(app_t *a) {
-    char why[200], iso[1100];
+    char why[200], iso[1100], name[64];
     int fd = open(a->job_path, O_RDONLY | O_BINARY);
     if (fd < 0) { say(a, "Cannot open %s: %s", a->job_path, strerror(errno)); return; }
     long n = rescue_probe(&a->r, fd, a->raw, why, sizeof why);
-    snprintf(iso, sizeof iso, "%s%crecovered.%s", a->outdir, SEP, a->r.ss == SS_RAW ? "bin" : "iso");
+    if (n > 0) rescue_label(&a->r, fd, name, sizeof name);   /* the same disc, so the same name as its dump */
+    snprintf(iso, sizeof iso, "%s%c%s.%s", a->outdir, SEP, name, a->r.ss == SS_RAW ? "bin" : "iso");
     if (n > 0 && rescue_open(&a->r, iso, n) == 0) {
         a->r.dev = 0;
         long got = rescue_merge(&a->r, fd);
@@ -174,13 +202,22 @@ static void worker(app_t *a) {
 }
 
 #ifdef _WIN32
-static unsigned __stdcall tmain(void *p) { worker(p); return 0; }
-static int spawn(app_t *a) { uintptr_t h = _beginthreadex(NULL, 0, tmain, a, 0, NULL); if (h) CloseHandle((HANDLE)h); return h ? 0 : -1; }
+typedef struct { void (*fn)(app_t *); app_t *a; } tjob;
+static unsigned __stdcall tmain(void *p) { tjob j = *(tjob *)p; free(p); j.fn(j.a); return 0; }
+static int spawn(void (*fn)(app_t *), app_t *a) {
+    tjob *j = malloc(sizeof *j); uintptr_t h;
+    j->fn = fn; j->a = a;
+    h = _beginthreadex(NULL, 0, tmain, j, 0, NULL);
+    if (h) CloseHandle((HANDLE)h); else free(j);
+    return h ? 0 : -1;
+}
 #else
-static void *tmain(void *p) { worker(p); return NULL; }
-static int spawn(app_t *a) {
-    pthread_t t;
-    if (pthread_create(&t, NULL, tmain, a)) return -1;
+typedef struct { void (*fn)(app_t *); app_t *a; } tjob;
+static void *tmain(void *p) { tjob j = *(tjob *)p; free(p); j.fn(j.a); return NULL; }
+static int spawn(void (*fn)(app_t *), app_t *a) {
+    pthread_t t; tjob *j = malloc(sizeof *j);
+    j->fn = fn; j->a = a;
+    if (pthread_create(&t, NULL, tmain, j)) { free(j); return -1; }
     pthread_detach(t); return 0;
 }
 #endif
@@ -191,7 +228,7 @@ static int launch(app_t *a, int job, const char *path) {
     a->r.out = -1; a->r.stop = 0; a->r.verbose = a->verbose; a->r.log = fwd; a->r.ctx = a;
     a->job = job; snprintf(a->job_path, sizeof a->job_path, "%s", path ? path : "");
     a->busy = 1;
-    if (spawn(a)) { a->busy = 0; return -1; }
+    if (spawn(worker, a)) { a->busy = 0; return -1; }
     return 0;
 }
 
@@ -201,4 +238,21 @@ int app_start(app_t *a) {
 }
 int  app_import(app_t *a, const char *file) { return launch(a, 1, file); }
 void app_pause(app_t *a) { a->r.stop = 1; }
-void app_quit(app_t *a) { a->r.stop = 1; while (a->busy) sleep_ms(20); }
+
+/* A read from a failing disc can block for minutes and cannot be interrupted, so after a short wait
+ * the map and cue sheet are saved without it; the image already holds every sector written so far.
+ * The worker closes the image itself when the drive finally lets go. */
+static void watchdog(app_t *a) {
+    for (int i = 0; i < 40 && a->busy; i++) sleep_ms(50);
+    if (a->busy) { say(a, "The drive is not answering: saved what was recovered so far"); rescue_flush(&a->r); }
+}
+void app_finish(app_t *a) {
+    if (!a->busy) return;
+    a->r.stop = 1; say(a, "Finishing now...");
+    spawn(watchdog, a);
+}
+void app_quit(app_t *a) {
+    a->r.stop = 1;
+    for (int i = 0; i < 60 && a->busy; i++) sleep_ms(50);
+    if (a->busy) rescue_flush(&a->r);   /* stuck drive: the process exits anyway */
+}

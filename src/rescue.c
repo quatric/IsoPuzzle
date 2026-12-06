@@ -1,4 +1,5 @@
 #include "rescue.h"
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -174,6 +175,30 @@ static int get(rescue_t *r, int fd, long i, long c, unsigned char *b) {
     return rd(fd, b, c * r->ss, (long long)i * r->ss) == (long long)c * r->ss;
 }
 
+void rescue_label(rescue_t *r, int fd, char *out, size_t n) {
+    unsigned char *b = malloc(r->ss); int off = 0, k = 0; char l[33];
+    snprintf(out, n, "recovered");
+    if (!b) return;
+    if (!get(r, fd, 16, 1, b)) goto done;
+    if (r->ss == SS_RAW) {   /* sync, header, then mode 1 data at 16 or mode 2 form 1 data at 24 */
+        if (b[0] || b[1] != 0xFF || b[11]) goto done;
+        off = b[15] == 2 ? 24 : 16;
+    }
+    if (memcmp(b + off + 1, "CD001", 5)) goto done;
+    for (int i = 0; i < 32; i++) l[i] = (char)b[off + 40 + i];
+    l[32] = 0;
+    for (int i = 31; i >= 0 && l[i] == ' '; i--) l[i] = 0;
+    for (int i = 0; l[i] && k < 32; i++) {
+        unsigned char c = (unsigned char)l[i];
+        if (c >= 128 || !(isalnum(c) || c == '-' || c == '.')) c = '_';
+        if (!(k == 0 && c == '.')) l[k++] = (char)c;   /* never a hidden file */
+    }
+    l[k] = 0;
+    if (k) snprintf(out, n, "%s", l);
+done:
+    free(b);
+}
+
 static void tick(rescue_t *r) { if (time(NULL) - r->saved >= 10) save(r); }
 
 int rescue_read(rescue_t *r, int fd, int giveup) {
@@ -227,10 +252,15 @@ static void cue(rescue_t *r) {
     fclose(f);
 }
 
-void rescue_close(rescue_t *r) {
+void rescue_flush(rescue_t *r) {
     if (r->out < 0 || !r->map) return;
     save(r);
     if (r->ss == SS_RAW) cue(r);
+}
+
+void rescue_close(rescue_t *r) {
+    if (r->out < 0 || !r->map) return;
+    rescue_flush(r);
     close(r->out); r->out = -1;
 }
 

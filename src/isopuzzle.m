@@ -51,7 +51,7 @@
     NSTextView *logView;
     NSProgressIndicator *bar;
     MapView *grid;
-    NSButton *startB, *pauseB, *ejectC, *downC, *rawC;
+    NSButton *startB, *pauseB, *finishB, *ejectC, *downC, *rawC;
     NSStepper *logStep, *giveStep;
     NSTimer *timer;
 }
@@ -121,8 +121,9 @@ static void on_done(void *ctx) {
     [[dirLabel cell] setLineBreakMode:NSLineBreakByTruncatingMiddle];
     [self button:@"Change" x:212 y:123 w:80 action:@selector(changeDir:)];
     rawC = [self check:@"Audio / VCD / SVCD (raw 2352)" x:22 y:138]; [rawC setFrame:NSMakeRect(22, 138, 270, 18)];
-    startB = [self button:@"Start" x:22 y:172 w:62 action:@selector(start:)];
-    pauseB = [self button:@"Pause" x:92 y:172 w:62 action:@selector(pause:)]; [pauseB setEnabled:NO];
+    startB = [self button:@"Start" x:22 y:172 w:58 action:@selector(start:)];
+    pauseB = [self button:@"Pause" x:84 y:172 w:58 action:@selector(pause:)]; [pauseB setEnabled:NO];
+    finishB = [self button:@"Finish Now" x:146 y:172 w:82 action:@selector(finishNow:)]; [finishB setEnabled:NO];
     [self button:@"Exit" x:232 y:172 w:68 action:@selector(exit:)];
 
     bar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 206, 290, 12)] autorelease];
@@ -156,6 +157,8 @@ static void on_done(void *ctx) {
 
     [win center]; [win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
     [self refreshDrives];
+    { char d[64]; app_disc_event(&core, d); }   /* learn which discs are in already */
+    [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(pollDisc) userInfo:nil repeats:YES];
 
     /* IsoPuzzle <source> [folder] starts reading at once */
     NSArray *args = [[NSProcessInfo processInfo] arguments];
@@ -171,6 +174,15 @@ static void on_done(void *ctx) {
     [src removeAllItems];
     for (int i = 0; i < n; i++) [src addItemWithObjectValue:[NSString stringWithUTF8String:d[i]]];
     if (n && ![[src stringValue] length]) [src selectItemAtIndex:0];
+}
+- (void)pollDisc {   /* a disc was put in or taken out */
+    char d[64];
+    if (core.busy) return;
+    int e = app_disc_event(&core, d);
+    if (e > 0) {
+        [self refreshDrives]; [src setStringValue:[NSString stringWithUTF8String:d]];
+        [self appendLog:[NSString stringWithFormat:@"Disc inserted: %s", d]];
+    } else if (e < 0) { [self refreshDrives]; [self appendLog:@"Disc removed"]; }
 }
 - (void)load:(id)s { app_tray("", 0); [self refreshDrives]; }
 - (void)eject:(id)s { app_tray("", 1); }
@@ -208,7 +220,7 @@ static void on_done(void *ctx) {
 }
 - (void)begin:(int)rc {
     if (rc) return;
-    [startB setEnabled:NO]; [pauseB setEnabled:YES];
+    [startB setEnabled:NO]; [pauseB setEnabled:YES]; [finishB setEnabled:YES];
     if (!timer) timer = [[NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(refresh) userInfo:nil repeats:YES] retain];
 }
 - (void)start:(id)s { [self take]; [self begin:app_start(&core)]; }
@@ -224,6 +236,7 @@ static void on_done(void *ctx) {
     [self take]; [self begin:app_import(&core, [path UTF8String])];
 }
 - (void)pause:(id)s { app_pause(&core); }
+- (void)finishNow:(id)s { app_finish(&core); }
 - (void)exit:(id)s { [NSApp terminate:nil]; }
 
 - (void)refresh {
@@ -233,7 +246,7 @@ static void on_done(void *ctx) {
 }
 - (void)finished {
     [timer invalidate]; [timer release]; timer = nil;
-    [self refresh]; [startB setEnabled:YES]; [pauseB setEnabled:NO];
+    [self refresh]; [startB setEnabled:YES]; [pauseB setEnabled:NO]; [finishB setEnabled:NO];
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { app_quit(&core); return NSTerminateNow; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }

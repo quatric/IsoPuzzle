@@ -7,12 +7,12 @@
 #include <string.h>
 
 enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PAUSE, ID_EXIT,
-       ID_LOGP, ID_LOGM, ID_CLEAR, ID_GIVEP, ID_GIVEM, ID_EJECT, ID_DOWN, ID_LOG, ID_MAP, ID_BAR, ID_RAW };
+       ID_LOGP, ID_LOGM, ID_CLEAR, ID_GIVEP, ID_GIVEM, ID_EJECT, ID_DOWN, ID_LOG, ID_MAP, ID_BAR, ID_RAW, ID_FINISH };
 #define WM_LOG  (WM_APP + 1)
 #define WM_DONE (WM_APP + 2)
 
 static app_t core;
-static HWND win, src, dirl, logv, bar, map, logl, givel, startb, pauseb, ejectc, downc, rawc;
+static HWND win, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
 static HFONT font;
 static int verbose, give;
 
@@ -43,7 +43,7 @@ static void take(void) {
 }
 static void begin(int rc) {
     if (rc) return;
-    EnableWindow(startb, FALSE); EnableWindow(pauseb, TRUE);
+    EnableWindow(startb, FALSE); EnableWindow(pauseb, TRUE); EnableWindow(finishb, TRUE);
     SetTimer(win, 1, 250, NULL);
 }
 static void refresh(void) {
@@ -100,6 +100,20 @@ static void steppers(int id) {
     }
 }
 
+static void addlog(const char *s) {
+    int len = GetWindowTextLengthA(logv);
+    SendMessageA(logv, EM_SETSEL, len, len); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)s);
+    SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)"\r\n");
+}
+
+static void poll_disc(void) {   /* a disc was put in or taken out */
+    char d[64], t[100];
+    if (core.busy) return;
+    int e = app_disc_event(&core, d);
+    if (e > 0) { refresh_drives(); SetWindowTextA(src, d); snprintf(t, sizeof t, "Disc inserted: %s", d); addlog(t); }
+    else if (e < 0) { refresh_drives(); addlog("Disc removed"); }
+}
+
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     char p[1024];
     switch (m) {
@@ -111,19 +125,15 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_CHANGE: pick_dir(); break;
         case ID_START: take(); begin(app_start(&core)); break;
         case ID_PAUSE: app_pause(&core); break;
+        case ID_FINISH: app_finish(&core); break;
         case ID_EXIT: DestroyWindow(h); break;
         case ID_CLEAR: SetWindowTextA(logv, ""); break;
         case ID_LOGP: case ID_LOGM: case ID_GIVEP: case ID_GIVEM: steppers(LOWORD(w)); break;
         }
         return 0;
-    case WM_LOG: {
-        char *s = (char *)l; int len = GetWindowTextLengthA(logv);
-        SendMessageA(logv, EM_SETSEL, len, len); SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)s);
-        SendMessageA(logv, EM_REPLACESEL, 0, (LPARAM)"\r\n"); free(s);
-        return 0;
-    }
-    case WM_DONE: KillTimer(h, 1); refresh(); EnableWindow(startb, TRUE); EnableWindow(pauseb, FALSE); return 0;
-    case WM_TIMER: refresh(); return 0;
+    case WM_LOG: addlog((char *)l); free((char *)l); return 0;
+    case WM_DONE: KillTimer(h, 1); refresh(); EnableWindow(startb, TRUE); EnableWindow(pauseb, FALSE); EnableWindow(finishb, FALSE); return 0;
+    case WM_TIMER: if (w == 2) poll_disc(); else refresh(); return 0;
     case WM_DESTROY: app_quit(&core); PostQuitMessage(0); return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -159,7 +169,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     dirl = mk("STATIC", core.outdir, SS_PATHELLIPSIS, 22, 122, 185, 16, ID_DIR);
     rawc = mk("BUTTON", "Audio / VCD / SVCD (raw 2352)", BS_AUTOCHECKBOX | WS_TABSTOP, 22, 140, 270, 16, ID_RAW);
     btn("Change", 212, 123, 80, ID_CHANGE);
-    startb = btn("Start", 22, 172, 62, ID_START); pauseb = btn("Pause", 92, 172, 62, ID_PAUSE); EnableWindow(pauseb, FALSE);
+    startb = btn("Start", 22, 172, 58, ID_START); pauseb = btn("Pause", 84, 172, 58, ID_PAUSE); EnableWindow(pauseb, FALSE);
+    finishb = btn("Finish Now", 146, 172, 82, ID_FINISH); EnableWindow(finishb, FALSE);
     btn("Exit", 232, 172, 68, ID_EXIT);
     bar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 206, 290, 12, win, (HMENU)ID_BAR, inst, NULL);
     logv = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 228, 290, 162, ID_LOG);
@@ -171,6 +182,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     ejectc = mk("BUTTON", "Eject", BS_AUTOCHECKBOX | WS_TABSTOP, 325, 340, 130, 18, ID_EJECT);
     downc = mk("BUTTON", "Shutdown", BS_AUTOCHECKBOX | WS_TABSTOP, 325, 362, 130, 18, ID_DOWN);
     refresh_drives();
+    { char d[64]; app_disc_event(&core, d); }   /* learn which discs are in already */
+    SetTimer(win, 2, 2000, NULL);
     ShowWindow(win, show);
 
     MSG msg;

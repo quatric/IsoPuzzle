@@ -6,16 +6,23 @@ parts first, comes back to retry them one sector at a time, and keeps a map of w
 can pause, resume later, or fill the gaps from another image of the same disc ("puzzle" the
 pieces together).
 
-* **Data CDs and DVDs** (2048-byte sectors): written to `recovered.iso`.
+* **Data CDs and DVDs** (2048-byte sectors): written to `<disc label>.iso`.
 * **Audio CD, VCD and SVCD** (tick *Audio / VCD / SVCD (raw 2352)*): raw 2352-byte sectors are
-  written to `recovered.bin` with a `recovered.cue`. The cue sheet describes the disc as one track
+  written to `<disc label>.bin` with a `.cue`. The cue sheet describes the disc as one track
   (AUDIO, or MODE2/2352 when the first sector has a data sync pattern); split it afterwards
   with any cue tool.
+* **File names** come from the disc's ISO 9660 volume label (a disc called `MY DISC` becomes
+  `MY_DISC.iso`); without one, such as on an Audio CD, they are called `recovered`.
 * **Import File**: fills the sectors still missing from another image of the same disc (an ISO,
   or a BIN for raw mode). Sectors that are all zeros count as missing, since other tools write
   zeros for what they could not read.
-* **Pause / Start**: the map is saved next to the image as `recovered.iso.map` (one byte per
+* **Pause / Start**: the map is saved next to the image as `<name>.iso.map` (one byte per
   sector: 0 not tried, 1 good, 2 unreadable) and is picked up again by the next run into the same folder.
+* **Disc detection**: put a disc in and the drive is filled into Source by itself (the windows check every
+  couple of seconds while idle, and the Source list only shows drives that hold a disc).
+* **Finish Now**: ends the dump immediately, whatever the drive is doing, and keeps everything
+  recovered so far. Pause waits for the drive's current read; Finish Now saves the map even if the
+  drive does not answer.
 * **Give Up On Failure**: stop after N single-sector passes (Never keeps going until paused).
 * **On Completion**: eject the disc and/or shut the computer down.
 * The coloured grid is the disc: green read, red unreadable, yellow partly read, grey not tried.

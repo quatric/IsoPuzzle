@@ -8,13 +8,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { LD = 1, EJ, IMPORT, START, PAUSE, EXIT, CLEAR, LOGP, LOGM, GIVEP, GIVEM, CHANGE_UNUSED };
+enum { LD = 1, EJ, IMPORT, START, PAUSE, FINISH, EXIT, CLEAR, LOGP, LOGM, GIVEP, GIVEM, CHANGE_UNUSED };
 typedef struct { int x, y, w, h; const char *t; int id; } btn_t;
 static const btn_t btns[] = {
     { 22, 68, 34, 24, "Ld", LD }, { 60, 68, 34, 24, "Ej", EJ }, { 212, 68, 80, 24, "Import", IMPORT },
-    { 22, 172, 62, 24, "Start", START }, { 92, 172, 62, 24, "Pause", PAUSE }, { 232, 172, 68, 24, "Exit", EXIT },
+    { 22, 172, 58, 24, "Start", START }, { 84, 172, 58, 24, "Pause", PAUSE }, { 146, 172, 82, 24, "Finish Now", FINISH }, { 232, 172, 68, 24, "Exit", EXIT },
     { 325, 212, 18, 18, "+", LOGP }, { 325, 232, 18, 18, "-", LOGM }, { 405, 218, 58, 22, "Clear", CLEAR },
     { 325, 276, 18, 18, "+", GIVEP }, { 325, 296, 18, 18, "-", GIVEM },
 };
@@ -70,7 +71,7 @@ static void draw(void) {
         text(fld[i].x + 4, fld[i].y + fld[i].h / 2 + asc / 2, t);
     }
     for (size_t i = 0; i < sizeof btns / sizeof *btns; i++) {
-        int off = (btns[i].id == START && core.busy) || (btns[i].id == PAUSE && !core.busy);
+        int off = (btns[i].id == START && core.busy) || ((btns[i].id == PAUSE || btns[i].id == FINISH) && !core.busy);
         box(btns[i].x, btns[i].y, btns[i].w, btns[i].h, off ? 0xB0B0B0 : light);
         int tw = (int)strlen(btns[i].t) * cw;
         text(btns[i].x + (btns[i].w - tw) / 2, btns[i].y + btns[i].h / 2 + asc / 2, btns[i].t);
@@ -132,6 +133,7 @@ static void act(int id) {
     case IMPORT: take(); app_import(&core, fld[F_IMP].t); break;
     case START: take(); app_start(&core); break;
     case PAUSE: app_pause(&core); break;
+    case FINISH: app_finish(&core); break;
     case EXIT: quit = 1; break;
     case CLEAR: pthread_mutex_lock(&mu); nlines = 0; pthread_mutex_unlock(&mu); break;
     case LOGP: verbose = 1; break;
@@ -169,7 +171,15 @@ int main(int argc, char **argv) {
         act(START);
     }
 
+    { char dd[64]; app_disc_event(&core, dd); }   /* learn which discs are in already */
+    time_t polled = time(NULL);
     while (!quit) {
+        if (!core.busy && time(NULL) - polled >= 2) {   /* a disc was put in or taken out */
+            char dd[64], t[100]; int ev = app_disc_event(&core, dd);
+            polled = time(NULL);
+            if (ev > 0) { snprintf(fld[F_SRC].t, sizeof fld[F_SRC].t, "%s", dd); snprintf(t, sizeof t, "Disc inserted: %s", dd); on_log(NULL, t); }
+            else if (ev < 0) on_log(NULL, "Disc removed");
+        }
         while (XPending(dpy)) {
             XEvent e; XNextEvent(dpy, &e);
             if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == del) quit = 1;

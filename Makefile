@@ -42,8 +42,12 @@ app: $(BUILD)/isopuzzle resources/Info.plist resources/AppIcon.icns
 $(BUILD)/test_rescue: tests/test_rescue.c $(BUILD)/rescue.o | $(BUILD)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(BUILD)/test_rescue
+$(BUILD)/test_finish: tests/test_finish.c $(CORE) | $(BUILD)
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(BUILD)/test_rescue $(BUILD)/test_finish
 	$(BUILD)/test_rescue
+	$(BUILD)/test_finish
 
 install: all
 	cp -R "$(APP)" /Applications/
