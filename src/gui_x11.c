@@ -2,6 +2,7 @@
  * Text fields take typed text (Tab moves between them); there is no clipboard or file dialog. */
 #include "app_core.h"
 #include "dd.h"
+#include "dvdtools.h"
 #include "updater.h"
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -31,7 +32,7 @@ static struct { int x, y; const char *t; int on; } chk[] = {
 };
 
 static app_t core;
-static Display *dpy; static Window win, topw, rwin, bwin; static GC gc; static XFontStruct *fs;
+static Display *dpy; static Window win, topw, rwin, bwin, twin; static GC gc; static XFontStruct *fs;
 static unsigned long white, black, grey, red, green, yellow, light;
 static int focus = -1, verbose, give, quit, tab;
 static upd_t upd;
@@ -283,35 +284,132 @@ static void bclick(XButtonEvent *e) {
     }
 }
 
+/* ---- the Disc Tools tab: disc info, verify, DVD-Video titles, title / file copy, burn an image ---- */
+enum { T_SRC, T_IMG, T_DIR, T_TITLE, T_DRIVE, NT };
+static struct { int x, y, w, h; char t[1024]; } tfld[NT] = {
+    { 64, 8, 406, 24, "" }, { 64, 36, 406, 24, "" }, { 64, 64, 406, 24, "" }, { 44, 92, 40, 24, "1" }, { 180, 92, 110, 24, "" },
+};
+static const btn_t tbtn[7] = {
+    { 10, 124, 78, 24, "Disc Info", DT_INFO }, { 92, 124, 64, 24, "Verify", DT_VERIFY }, { 160, 124, 84, 24, "List Titles", DT_TITLES },
+    { 248, 124, 70, 24, "Rip Title", DT_RIP }, { 322, 124, 80, 24, "Copy Files", DT_COPY }, { 10, 152, 84, 24, "Burn Image", DT_BURN },
+    { 98, 152, 62, 24, "Cancel", 99 },
+};
+static int tfocus = -1, tsplit, tscroll, tarm;
+static dt_job tjob;
+static volatile int tbusy, tdone;
+static char tstatus[200];
+#define TLW 64
+#define TNL 12
+static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;
+static char tlines[500][TLW + 1]; static int ntl;
+static void tools_log(void *c, const char *m) {
+    (void)c; pthread_mutex_lock(&tmu);
+    for (const char *p = m; ; ) {
+        size_t len = strcspn(p, "\n");
+        for (size_t i = 0; i < len || i == 0; i += TLW) { snprintf(tlines[ntl % 500], TLW + 1, "%.*s", (int)(len - i < TLW ? len - i : TLW), p + i); ntl++; if (i + TLW >= len) break; }
+        if (!p[len]) break;
+        p += len + 1;
+    }
+    pthread_mutex_unlock(&tmu);
+}
+static void *tworker(void *p) { (void)p; dt_run(&tjob); tdone = 1; return NULL; }
+static void tools_go(int op) {
+    pthread_t t;
+    if (tbusy || bbusy || core.busy) { tools_log(NULL, "Another job is running: wait for it to finish."); return; }
+    if (op == DT_BURN && !tarm) { tarm = 1; snprintf(tstatus, sizeof tstatus, "Click Burn Image again to write the disc (it cannot be erased)"); return; }
+    tarm = 0; tstatus[0] = 0;
+    memset(&tjob, 0, sizeof tjob);
+    tjob.op = op; tjob.log = tools_log;
+    snprintf(tjob.src, sizeof tjob.src, "%s", tfld[T_SRC].t); snprintf(tjob.image, sizeof tjob.image, "%s", tfld[T_IMG].t);
+    snprintf(tjob.dir, sizeof tjob.dir, "%s", tfld[T_DIR].t); snprintf(tjob.drive, sizeof tjob.drive, "%s", tfld[T_DRIVE].t);
+    tjob.title = atoi(tfld[T_TITLE].t); tjob.split = tsplit;
+    tdone = 0; tbusy = 1; tscroll = 0;
+    if (pthread_create(&t, NULL, tworker, NULL)) { tbusy = 0; tools_log(NULL, "Cannot start the worker thread"); return; }
+    pthread_detach(t);
+}
+static void draw_tools(void) {
+    char t[300]; int cw = fs->max_bounds.width, asc = fs->ascent;
+    XSetForeground(dpy, gc, grey); XFillRectangle(dpy, win, gc, 0, 0, 480, 400);
+    text(10, 25, "Source"); text(10, 53, "Image"); text(10, 81, "Folder"); text(10, 109, "Title"); text(96, 109, "Burn drive");
+    for (int i = 0; i < NT; i++) {
+        box(tfld[i].x, tfld[i].y, tfld[i].w, tfld[i].h, white);
+        int cap = (tfld[i].w - 8) / cw, len = (int)strlen(tfld[i].t);
+        snprintf(t, sizeof t, "%s%s", len > cap ? tfld[i].t + len - cap + 1 : tfld[i].t, tfocus == i ? "_" : "");
+        text(tfld[i].x + 4, tfld[i].y + tfld[i].h / 2 + asc / 2, t);
+    }
+    box(300, 96, 14, 14, white);
+    if (tsplit) { XDrawLine(dpy, win, gc, 302, 98, 311, 107); XDrawLine(dpy, win, gc, 311, 98, 302, 107); }
+    text(320, 107, "Split >4 GB");
+    for (int i = 0; i < 7; i++) {
+        int off = tbtn[i].id == 99 ? !tbusy : tbusy;
+        box(tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h, off ? 0xB0B0B0 : light);
+        text(tbtn[i].x + (tbtn[i].w - (int)strlen(tbtn[i].t) * cw) / 2, tbtn[i].y + tbtn[i].h / 2 + asc / 2, tbtn[i].t);
+    }
+    box(10, 184, 460, 10, white);
+    if (tbusy && tjob.total) { XSetForeground(dpy, gc, 0x2060D0); XFillRectangle(dpy, win, gc, 11, 185, (int)(458 * tjob.done / tjob.total), 8); }
+    snprintf(t, sizeof t, "%.64s", tbusy && tjob.what[0] ? tjob.what : tstatus);
+    text(10, 208, t);
+    box(10, 214, 460, 176, white);
+    pthread_mutex_lock(&tmu);
+    for (int i = 0; i < TNL; i++) {
+        int n = ntl - TNL - tscroll + i;
+        if (n >= 0 && n < ntl && ntl - n <= 500) text(14, 229 + i * 14, tlines[n % 500]);
+    }
+    pthread_mutex_unlock(&tmu);
+}
+static void tkey(KeySym k, const char *b, int n) {
+    if (tfocus < 0) return;
+    int len = (int)strlen(tfld[tfocus].t);
+    if (k == XK_BackSpace) { if (len) tfld[tfocus].t[len - 1] = 0; }
+    else if (k == XK_Tab) tfocus = (tfocus + 1) % NT;
+    else if (k == XK_Return || k == XK_Escape) tfocus = -1;
+    else if (n == 1 && (unsigned char)b[0] >= 32 && len < (int)sizeof tfld[tfocus].t - 1) { tfld[tfocus].t[len] = b[0]; tfld[tfocus].t[len + 1] = 0; }
+}
+static void tclick(XButtonEvent *e) {
+    int x = e->x, y = e->y, was = tarm;
+    if (e->button == 4) { if (tscroll < ntl - TNL) tscroll++; return; }
+    if (e->button == 5) { if (tscroll > 0) tscroll--; return; }
+    if (e->button != 1) return;
+    tarm = 0;
+    tfocus = -1;
+    for (int i = 0; i < NT; i++) if (inside(x, y, tfld[i].x, tfld[i].y, tfld[i].w, tfld[i].h)) tfocus = i;
+    if (inside(x, y, 300, 96, 14, 14)) tsplit = !tsplit;
+    for (int i = 0; i < 7; i++) if (inside(x, y, tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h)) {
+        if (tbtn[i].id == 99) tjob.cancel = 1;
+        else if (!tbusy) { tarm = was; tools_go(tbtn[i].id); }
+        return;
+    }
+}
+
 /* ---- tabs and the update banner (drawn on the top window, above both pages) ---- */
 static void draw_tabs(void) {
-    static const char *const names[2] = { "Rescue", "Browse" };
+    static const char *const names[3] = { "Rescue", "Browse", "Disc Tools" };
     int cw = fs->max_bounds.width;
     XSetForeground(dpy, gc, grey); XFillRectangle(dpy, win, gc, 0, 0, 480, TABH);
-    for (int i = 0; i < 2; i++) {
-        int x = 6 + i * 80;
-        XSetForeground(dpy, gc, i == tab ? light : grey); XFillRectangle(dpy, win, gc, x, 2, 76, TABH - 2);
-        XSetForeground(dpy, gc, black); XDrawRectangle(dpy, win, gc, x, 2, 75, TABH - 3);
-        text(x + (76 - (int)strlen(names[i]) * cw) / 2, 17, names[i]);
+    for (int i = 0; i < 3; i++) {
+        int x = 6 + i * 86;
+        XSetForeground(dpy, gc, i == tab ? light : grey); XFillRectangle(dpy, win, gc, x, 2, 82, TABH - 2);
+        XSetForeground(dpy, gc, black); XDrawRectangle(dpy, win, gc, x, 2, 81, TABH - 3);
+        text(x + (82 - (int)strlen(names[i]) * cw) / 2, 17, names[i]);
     }
     char t[100] = "";
     switch (upd.state) {
-    case UPD_FOUND: snprintf(t, sizeof t, "%s is out - click to %s", upd.tag, upd_can_install(&upd) ? "update" : "download"); break;
+    case UPD_FOUND: snprintf(t, sizeof t, "%s out: click to %s", upd.tag, upd_can_install(&upd) ? "update" : "get it"); break;
     case UPD_INSTALLING: snprintf(t, sizeof t, "Updating..."); break;
-    case UPD_FAILED: snprintf(t, sizeof t, "Update failed - click for the page"); break;
+    case UPD_FAILED: snprintf(t, sizeof t, "Update failed: click"); break;
     }
     if (t[0]) { int w = (int)strlen(t) * cw; text(474 - w, 17, t); }
 }
 static void update_click(void) {
     if (upd.state == UPD_FOUND) {
-        if (core.busy || bbusy) return;
+        if (core.busy || bbusy || tbusy) return;
         if (upd_can_install(&upd)) upd_install_async(&upd, NULL, NULL);
         else { upd_open_page(upd.page); upd.state = UPD_NONE; }
     } else if (upd.state == UPD_FAILED) { upd_open_page(upd.page); upd.state = UPD_NONE; }
 }
 static void draw(void) {
     win = topw; draw_tabs();
-    if (tab == 0) { win = rwin; draw_rescue(); } else { win = bwin; draw_browse(); }
+    if (tab == 0) { win = rwin; draw_rescue(); } else if (tab == 1) { win = bwin; draw_browse(); } else { win = twin; draw_tools(); }
     win = topw;
     XFlush(dpy);
 }
@@ -359,10 +457,12 @@ int main(int argc, char **argv) {
     XSetWMNormalHints(dpy, topw, h);
     rwin = XCreateSimpleWindow(dpy, topw, 0, TABH, 480, 400, 0, black, grey);
     bwin = XCreateSimpleWindow(dpy, topw, 0, TABH, 480, 400, 0, black, grey);
+    twin = XCreateSimpleWindow(dpy, topw, 0, TABH, 480, 400, 0, black, grey);
     win = topw;
     XSelectInput(dpy, topw, ExposureMask | ButtonPressMask | KeyPressMask);
     XSelectInput(dpy, rwin, ExposureMask | ButtonPressMask | KeyPressMask);
     XSelectInput(dpy, bwin, ExposureMask | ButtonPressMask | KeyPressMask);
+    XSelectInput(dpy, twin, ExposureMask | ButtonPressMask | KeyPressMask);
     Atom del = XInternAtom(dpy, "WM_DELETE_WINDOW", False); XSetWMProtocols(dpy, topw, &del, 1);
     gc = XCreateGC(dpy, topw, 0, NULL); XSetFont(dpy, gc, fs->fid);
     XMapWindow(dpy, rwin);
@@ -373,6 +473,7 @@ int main(int argc, char **argv) {
     snprintf(fld[F_DIR].t, sizeof fld[F_DIR].t, "%s", home ? home : ".");
     char d[8][64]; if (app_drives(d, 8)) { snprintf(fld[F_SRC].t, sizeof fld[F_SRC].t, "%s", d[0]); snprintf(bfld[0].t, sizeof bfld[0].t, "%s", d[0]); }
     snprintf(bfld[1].t, sizeof bfld[1].t, "%s", fld[F_DIR].t);
+    snprintf(tfld[T_DIR].t, sizeof tfld[T_DIR].t, "%s", fld[F_DIR].t); snprintf(tfld[T_SRC].t, sizeof tfld[T_SRC].t, "%s", bfld[0].t);
     upd_check_async(&upd, NULL, NULL);
     if (argc > 1) {   /* IsoPuzzle <source> [folder] starts reading at once */
         snprintf(fld[F_SRC].t, sizeof fld[F_SRC].t, "%s", argv[1]);
@@ -394,19 +495,20 @@ int main(int argc, char **argv) {
             if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == del) quit = 1;
             else if (e.type == ButtonPress && e.xbutton.window == topw) {
                 int x = e.xbutton.x, y = e.xbutton.y;
-                if (y < TABH && x >= 6 && x < 166 && e.xbutton.button == 1) {
-                    int nt = (x - 6) / 80;
-                    if (nt != tab) { XUnmapWindow(dpy, nt ? rwin : bwin); XMapWindow(dpy, nt ? bwin : rwin); tab = nt; }
-                } else if (y < TABH && x >= 170) update_click();
+                if (y < TABH && x >= 6 && x < 264 && e.xbutton.button == 1) {
+                    int nt = (x - 6) / 86; Window pages[3] = { rwin, bwin, twin };
+                    if (nt != tab) { XUnmapWindow(dpy, pages[tab]); XMapWindow(dpy, pages[nt]); tab = nt; }
+                } else if (y < TABH && x >= 270) update_click();
             } else if (e.type == ButtonPress && e.xbutton.window == bwin) bclick(&e.xbutton);
+            else if (e.type == ButtonPress && e.xbutton.window == twin) tclick(&e.xbutton);
             else if (e.type == ButtonPress) {
                 int x = e.xbutton.x, y = e.xbutton.y; focus = -1;
                 for (int i = 0; i < NF; i++) if (inside(x, y, fld[i].x, fld[i].y, fld[i].w, fld[i].h)) focus = i;
                 for (size_t i = 0; i < sizeof btns / sizeof *btns; i++) if (inside(x, y, btns[i].x, btns[i].y, btns[i].w, btns[i].h)) act(btns[i].id);
                 for (size_t i = 0; i < sizeof chk / sizeof *chk; i++) if (inside(x, y, chk[i].x, chk[i].y, 14, 14)) chk[i].on = !chk[i].on;
-            } else if (e.type == KeyPress && tab == 1) {
+            } else if (e.type == KeyPress && tab >= 1) {
                 char b[16]; KeySym k; int n = XLookupString(&e.xkey, b, sizeof b, &k, NULL);
-                bkey(k, b, n);
+                if (tab == 1) bkey(k, b, n); else tkey(k, b, n);
             } else if (e.type == KeyPress && focus >= 0) {
                 char b[16]; KeySym k; int n = XLookupString(&e.xkey, b, sizeof b, &k, NULL), len = (int)strlen(fld[focus].t);
                 if (k == XK_BackSpace) { if (len) fld[focus].t[len - 1] = 0; }
@@ -419,10 +521,11 @@ int main(int argc, char **argv) {
             bbusy = 0; bdone = 0;
             snprintf(bstatus, sizeof bstatus, "%s", bresult < 0 ? "Cancelled or failed" : bresult > 0 ? "Finished (some sectors could not be read and were zero-filled)" : "Finished");
         }
+        if (tbusy && tdone) { tbusy = 0; tdone = 0; }
         if (upd.state == UPD_READY) quit = 1;   /* the helper swaps the new copy in once this process has gone */
         draw();
         usleep(core.busy ? 100000 : 50000);
     }
-    bcancel = 1; app_quit(&core);
+    bcancel = 1; tjob.cancel = 1; app_quit(&core);
     return 0;
 }

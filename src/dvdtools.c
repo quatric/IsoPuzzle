@@ -1,0 +1,341 @@
+/* Disc Tools engine; see dvdtools.h. */
+#include "dvdtools.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+static void say(dt_job *j, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#include <stdarg.h>
+static void say(dt_job *j, const char *fmt, ...) {
+    char t[1400]; va_list ap;
+    va_start(ap, fmt); vsnprintf(t, sizeof t, fmt, ap); va_end(ap);
+    if (j->log) j->log(j->ctx, t);
+}
+static int ieq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return !*a && !*b;
+}
+static int prefix_ieq(const char *s, const char *p) {
+    for (; *p; s++, p++) if (tolower((unsigned char)*s) != tolower((unsigned char)*p)) return 0;
+    return 1;
+}
+static dd_node *child_named(dd_node *dir, const char *name) {
+    dd_expand(dir);
+    for (dd_node *k = dir->child; k; k = k->next) if (ieq(k->name, name)) return k;
+    return NULL;
+}
+/* the first volume of the disc (a DVD usually has a UDF and an ISO 9660 view of the same files) */
+static dd_node *first_volume(dd_ctx *c) {
+    for (dd_node *k = c->root.child; k; k = k->next) if (k->isdir) return k;
+    return NULL;
+}
+static dd_node *video_ts(dd_ctx *c) {
+    for (dd_node *v = c->root.child; v; v = v->next) { dd_node *d = child_named(v, "VIDEO_TS"); if (d && d->isdir) return d; }
+    return NULL;
+}
+static unsigned char *load(dd_node *f, size_t *n) {
+    if (!f || f->isdir || f->size == 0 || f->size > (8u << 20)) return NULL;
+    unsigned char *b = malloc((size_t)f->size);
+    if (!b) return NULL;
+    if (dd_read(f, 0, b, (size_t)f->size) != (i64)f->size) { free(b); return NULL; }
+    *n = (size_t)f->size;
+    return b;
+}
+
+/* ---- DVD-Video IFO parsing ---- */
+static int in(size_t n, size_t off, size_t len) { return off <= n && len <= n - off; }
+static int bcd(unsigned char b) { return (b >> 4) * 10 + (b & 15); }
+/* playing time of title ttn in a VTS IFO: its first program chain's time; -1 if the table is not there */
+static int vts_secs(const unsigned char *v, size_t n, int ttn) {
+    if (n < 0xD0 || memcmp(v, "DVDVIDEO-VTS", 12)) return -1;
+    size_t ptt = (size_t)be32(v + 0xC8) * 2048, pgcit = (size_t)be32(v + 0xCC) * 2048;
+    if (!ptt || !pgcit || !in(n, ptt, 8) || !in(n, pgcit, 8)) return -1;
+    int nt = be16(v + ptt);
+    if (ttn < 1 || ttn > nt || !in(n, ptt + 8 + 4 * (size_t)(ttn - 1), 4)) return -1;
+    size_t e = ptt + be32(v + ptt + 8 + 4 * (size_t)(ttn - 1));
+    if (!in(n, e, 4)) return -1;
+    int pgcn = be16(v + e), np = be16(v + pgcit);
+    if (pgcn < 1 || pgcn > np || !in(n, pgcit + 8 + 8 * (size_t)(pgcn - 1), 8)) return -1;
+    size_t pgc = pgcit + be32(v + pgcit + 8 + 8 * (size_t)(pgcn - 1) + 4);
+    if (!in(n, pgc, 12)) return -1;
+    return bcd(v[pgc + 4]) * 3600 + bcd(v[pgc + 5]) * 60 + bcd(v[pgc + 6]);
+}
+int dt_parse_titles(const unsigned char *vmg, size_t n, const unsigned char *(*vts)(void *, int, size_t *), void *ud, dt_title *out, int max) {
+    if (n < 0xC8 || memcmp(vmg, "DVDVIDEO-VMG", 12)) return -1;
+    size_t t = (size_t)be32(vmg + 0xC4) * 2048;
+    if (!t || !in(n, t, 8)) return -1;
+    int cnt = be16(vmg + t), k = 0;
+    for (int i = 0; i < cnt && k < max; i++) {
+        size_t e = t + 8 + 12 * (size_t)i;
+        if (!in(n, e, 12)) break;
+        dt_title *o = &out[k++];
+        o->angles = vmg[e + 1]; o->chapters = be16(vmg + e + 2); o->vts = vmg[e + 6]; o->ttn = vmg[e + 7]; o->secs = -1;
+        size_t vn = 0; const unsigned char *v = vts ? vts(ud, o->vts, &vn) : NULL;
+        if (v) o->secs = vts_secs(v, vn, o->ttn);
+    }
+    return k;
+}
+struct vtsctx { dd_node *dir; unsigned char *buf; int cached; size_t n; };
+static const unsigned char *vts_loader(void *ud, int nr, size_t *n) {
+    struct vtsctx *c = ud; char name[32];
+    if (c->cached != nr) {
+        free(c->buf); c->buf = NULL; c->cached = nr; c->n = 0;
+        snprintf(name, sizeof name, "VTS_%02d_0.IFO", nr);
+        c->buf = load(child_named(c->dir, name), &c->n);
+    }
+    *n = c->n;
+    return c->buf;
+}
+static u64 vts_vob_bytes(dd_node *dir, int vts) {
+    char pre[16]; u64 t = 0;
+    snprintf(pre, sizeof pre, "VTS_%02d_", vts);
+    dd_expand(dir);
+    for (dd_node *k = dir->child; k; k = k->next) {
+        size_t l = strlen(k->name);
+        if (!k->isdir && prefix_ieq(k->name, pre) && l > 4 && ieq(k->name + l - 4, ".VOB") && k->name[7] != '0') t += k->size;
+    }
+    return t;
+}
+
+/* ---- progress for the copy jobs: dd_extract restarts at zero for each file, the job's bar does not ---- */
+struct pg { dt_job *j; u64 base, total; };
+static int pg_cb(void *ud, u64 done, u64 total, const char *what) {
+    struct pg *p = ud; (void)total;
+    p->j->done = p->base + done; p->j->total = p->total;
+    snprintf(p->j->what, sizeof p->j->what, "%s", what ? what : "");
+    return p->j->cancel;
+}
+static u64 node_bytes(dd_node *n) {
+    if (!n->isdir) return n->size;
+    dd_expand(n);
+    u64 t = 0;
+    for (dd_node *k = n->child; k; k = k->next) t += node_bytes(k);
+    return t;
+}
+static int copy_nodes(dt_job *j, dd_node **nodes, int cnt, const char *dir) {
+    struct pg p = { j, 0, 0 }; int bad = 0;
+    for (int i = 0; i < cnt; i++) p.total += node_bytes(nodes[i]);
+    dd_split_limit = j->split ? 4294967296ULL - 2048 : 0;
+    for (int i = 0; i < cnt; i++) {
+        int r = dd_extract(nodes[i], dir, pg_cb, &p);
+        if (r < 0) { dd_split_limit = 0; return -1; }
+        bad += r; p.base += node_bytes(nodes[i]);
+    }
+    dd_split_limit = 0;
+    return bad;
+}
+
+/* ---- the jobs ---- */
+static dd_ctx *open_src(dt_job *j) {
+    char err[256]; dd_ctx *c;
+    if (!j->src[0]) { say(j, "Choose a source: a drive, a device or an image file."); return NULL; }
+    c = dd_open(j->src, err, sizeof err);
+    if (!c) say(j, "Cannot open %s: %s", j->src, err);
+    return c;
+}
+static void do_info(dt_job *j) {
+    dd_ctx *c = open_src(j); char h[32];
+    if (!c) { j->result = -1; return; }
+    u64 size = c->top ? c->top->size : 0;
+    const char *media = !size ? "unknown" : size <= 900000000ULL ? "CD" : size <= 4700000000ULL ? "DVD, single layer (DVD-5 size)" :
+                        size <= 8540000000ULL ? "DVD, dual layer (DVD-9 size)" : size <= 25025314816ULL ? "larger than a DVD (BD-25 size)" : "larger than a DVD";
+    say(j, "Source:   %s", j->src);
+    say(j, "Size:     %s (%llu sectors of 2048 bytes)", size ? dd_human(size, h) : "unknown", (unsigned long long)(size / 2048));
+    say(j, "Media:    %s", media);
+    say(j, "Layout:   %s", c->info);
+    for (dd_node *v = c->root.child; v; v = v->next) say(j, "Volume:   %s", v->name);
+    dd_node *vol = first_volume(c);
+    if (vol) {
+        const char *kind = NULL;
+        if (video_ts(c)) kind = "DVD-Video (VIDEO_TS)";
+        else if (child_named(vol, "BDMV")) kind = "Blu-ray video (BDMV)";
+        else if (child_named(vol, "MPEGAV")) kind = "Video CD / Super Video CD (MPEGAV)";
+        else if (child_named(vol, "AUDIO_TS")) kind = "DVD-Audio (AUDIO_TS)";
+        say(j, "Content:  %s", kind ? kind : "data disc");
+    }
+    dd_close(c);
+}
+static void do_titles(dt_job *j) {
+    dd_ctx *c = open_src(j); dt_title t[100]; struct vtsctx v = { NULL, NULL, -1, 0 };
+    if (!c) { j->result = -1; return; }
+    dd_node *dir = video_ts(c); size_t n = 0; unsigned char *vmg = dir ? load(child_named(dir, "VIDEO_TS.IFO"), &n) : NULL;
+    if (!vmg) { say(j, "No DVD-Video structure (VIDEO_TS/VIDEO_TS.IFO) on this disc."); j->result = -1; dd_close(c); return; }
+    v.dir = dir;
+    int cnt = dt_parse_titles(vmg, n, vts_loader, &v, t, 100);
+    if (cnt < 0) { say(j, "VIDEO_TS.IFO is damaged or not a DVD-Video table."); j->result = -1; }
+    else {
+        say(j, "%d title%s:", cnt, cnt == 1 ? "" : "s");
+        for (int i = 0; i < cnt; i++) {
+            char len[16] = "--:--:--", sz[32];
+            if (t[i].secs >= 0) snprintf(len, sizeof len, "%02d:%02d:%02d", t[i].secs / 3600, t[i].secs / 60 % 60, t[i].secs % 60);
+            say(j, "  Title %2d  set %02d  %3d chapter%s  %d angle%s  %s  %s", i + 1, t[i].vts, t[i].chapters, t[i].chapters == 1 ? " " : "s",
+                t[i].angles, t[i].angles == 1 ? " " : "s", len, dd_human(vts_vob_bytes(dir, t[i].vts), sz));
+        }
+        say(j, "Rip Title copies a title's whole set (the IFO, BUP and VOB files) with the menus' VIDEO_TS files.");
+    }
+    free(vmg); free(v.buf); dd_close(c);
+}
+static void do_rip(dt_job *j) {
+    dd_ctx *c = open_src(j); dt_title t[100];
+    if (!c) { j->result = -1; return; }
+    dd_node *dir = video_ts(c); size_t n = 0; unsigned char *vmg = dir ? load(child_named(dir, "VIDEO_TS.IFO"), &n) : NULL;
+    if (!vmg) { say(j, "No DVD-Video structure on this disc."); j->result = -1; dd_close(c); return; }
+    int cnt = dt_parse_titles(vmg, n, NULL, NULL, t, 100);
+    if (j->title < 1 || j->title > cnt) { say(j, "Title %d does not exist (the disc has %d). Use List Titles.", j->title, cnt); j->result = -1; }
+    else if (!j->dir[0]) { say(j, "Choose an output folder."); j->result = -1; }
+    else {
+        char out[1100], pre[16]; dd_node *list[400]; int k = 0; int vts = t[j->title - 1].vts;
+        snprintf(out, sizeof out, "%s/VIDEO_TS", j->dir);
+        snprintf(pre, sizeof pre, "VTS_%02d_", vts);
+        dd_expand(dir);
+        for (dd_node *f = dir->child; f && k < 400; f = f->next)
+            if (!f->isdir && (prefix_ieq(f->name, "VIDEO_TS.") || prefix_ieq(f->name, pre))) list[k++] = f;
+        say(j, "Copying title %d (set %02d, %d files) to %s", j->title, vts, k, out);
+        int r = copy_nodes(j, list, k, out);
+        j->result = r;
+        say(j, r < 0 ? "Cancelled or failed." : r > 0 ? "Done; %d file(s) had unreadable parts, zero-filled." : "Done.", r);
+    }
+    free(vmg); dd_close(c);
+}
+static void do_copy(dt_job *j) {
+    dd_ctx *c = open_src(j);
+    if (!c) { j->result = -1; return; }
+    dd_node *vol = first_volume(c);
+    if (!vol || !j->dir[0]) { say(j, !vol ? "No readable file system on this disc." : "Choose an output folder."); j->result = -1; dd_close(c); return; }
+    dd_expand(vol);
+    dd_node *list[4096]; int k = 0;
+    for (dd_node *f = vol->child; f && k < 4096; f = f->next) list[k++] = f;
+    say(j, "Copying %s to %s%s", vol->name, j->dir, j->split ? " (splitting files over 4 GB)" : "");
+    int r = copy_nodes(j, list, k, j->dir);
+    j->result = r;
+    say(j, r < 0 ? "Cancelled or failed." : r > 0 ? "Done; %d file(s) had unreadable parts, zero-filled." : "Done. Files are copied exactly as stored; an encrypted DVD stays encrypted.", r);
+    dd_close(c);
+}
+
+static unsigned crc_table[256];
+static unsigned crc32_update(unsigned crc, const unsigned char *p, size_t n) {
+    if (!crc_table[1]) for (unsigned i = 0; i < 256; i++) { unsigned c = i; for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; crc_table[i] = c; }
+    crc = ~crc;
+    while (n--) crc = crc_table[(crc ^ *p++) & 255] ^ (crc >> 8);
+    return ~crc;
+}
+static void do_verify(dt_job *j) {
+    dd_ctx *c = open_src(j); FILE *img = NULL;
+    if (!c) { j->result = -1; return; }
+    dd_src *s = c->top;
+    if (!s || !s->size) { say(j, "The size of this source is unknown, so it cannot be verified."); j->result = -1; dd_close(c); return; }
+    if (j->image[0] && !(img = fopen(j->image, "rb"))) { say(j, "Cannot open the image %s", j->image); j->result = -1; dd_close(c); return; }
+    enum { N = 64 };
+    static unsigned char buf[N * 2048], cmp[N * 2048];
+    u64 sectors = s->size / 2048, bad = 0, diff = 0, pos = 0; unsigned crc = 0;
+    j->total = s->size; j->done = 0; snprintf(j->what, sizeof j->what, "Verifying");
+    while (pos < s->size && !j->cancel) {
+        size_t want = s->size - pos < sizeof buf ? (size_t)(s->size - pos) : sizeof buf;
+        if (!dd_pread(s, pos, buf, want)) {   /* find the sectors that cannot be read, zero-fill them */
+            for (size_t p = 0; p < want; p += 2048) {
+                size_t w = want - p < 2048 ? want - p : 2048;
+                if (!dd_pread(s, pos + p, buf + p, w)) { memset(buf + p, 0, w); bad++; }
+            }
+        }
+        crc = crc32_update(crc, buf, want);
+        if (img) {
+            size_t g = fread(cmp, 1, want, img);
+            if (g != want) { diff += (want - g + 2047) / 2048; memset(cmp + g, 0, want - g); }
+            for (size_t p = 0; p < g; p += 2048) { size_t w = g - p < 2048 ? g - p : 2048; if (memcmp(buf + p, cmp + p, w)) diff++; }
+        }
+        pos += want; j->done = pos;
+    }
+    if (j->cancel) { say(j, "Cancelled."); j->result = -1; }
+    else {
+        say(j, "Read %llu sectors: %llu unreadable.", (unsigned long long)sectors, (unsigned long long)bad);
+        say(j, "CRC-32 of the data: %08X", crc);
+        if (img) {
+            long extra = 0; if (fgetc(img) != EOF) extra = 1;
+            say(j, "Compared with %s: %llu sector(s) differ%s.", j->image, (unsigned long long)diff, extra ? ", and the image is longer than the disc" : "");
+            j->result = diff || extra ? 1 : bad ? 1 : 0;
+        } else j->result = bad ? 1 : 0;
+        say(j, j->result ? (bad ? "Verify found problems." : "The image does not match.") : "Verify passed.");
+    }
+    if (img) fclose(img);
+    dd_close(c);
+}
+
+/* ---- burning: the system's own tools do the writing ---- */
+static int run_logged(dt_job *j, const char *cmd) {
+#ifdef _WIN32
+    char out[MAX_PATH + 40], full[2600]; STARTUPINFOA si; PROCESS_INFORMATION pi; DWORD rc = 1;
+    GetTempPathA(MAX_PATH, out); strcat(out, "isopuzzle-burn.txt");
+    snprintf(full, sizeof full, "cmd.exe /c \"%s > \"%s\" 2>&1\"", cmd, out);
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    if (!CreateProcessA(NULL, full, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
+    while (WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT) if (j->cancel) { TerminateProcess(pi.hProcess, 1); break; }
+    GetExitCodeProcess(pi.hProcess, &rc); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    FILE *f = fopen(out, "r"); char line[400];
+    if (f) { while (fgets(line, sizeof line, f)) { line[strcspn(line, "\r\n")] = 0; if (line[0]) say(j, "%s", line); } fclose(f); remove(out); }
+    return (int)rc;
+#else
+    char full[2600]; char line[400];
+    snprintf(full, sizeof full, "%s 2>&1", cmd);
+    FILE *p = popen(full, "r");
+    if (!p) return -1;
+    while (fgets(line, sizeof line, p)) { line[strcspn(line, "\r\n")] = 0; if (line[0]) say(j, "%s", line); }   /* a cancel waits for the burner: stopping mid-write wastes the disc */
+    int st = pclose(p);
+    return st;
+#endif
+}
+static int safe_arg(const char *s) {
+    for (; *s; s++) if (*s == '"' || *s == '\'' || *s == '`' || *s == '$' || *s == '\\' || *s == '\n' || *s == '&' || *s == '|' || *s == ';' || *s == '<' || *s == '>' || *s == '%') return 0;
+    return 1;
+}
+static void do_burn(dt_job *j) {
+    char cmd[2400]; FILE *f;
+    if (!j->image[0] || !(f = fopen(j->image, "rb"))) { say(j, "Choose an image file to burn."); j->result = -1; return; }
+    fclose(f);
+    if (!safe_arg(j->image) || !safe_arg(j->drive)) { say(j, "The image or drive name has a character that cannot be passed to the burning tool."); j->result = -1; return; }
+    snprintf(j->what, sizeof j->what, "Burning (do not eject the disc)");
+    say(j, "Burning %s%s%s ...", j->image, j->drive[0] ? " to " : "", j->drive);
+#if defined(__APPLE__)
+    if (j->drive[0]) snprintf(cmd, sizeof cmd, "hdiutil burn -noverifyburn -device '%s' '%s'", j->drive, j->image);
+    else snprintf(cmd, sizeof cmd, "hdiutil burn -noverifyburn '%s'", j->image);
+#elif defined(_WIN32)
+    if (j->drive[0]) snprintf(cmd, sizeof cmd, "isoburn.exe /Q %s \"%s\"", j->drive, j->image);
+    else {   /* no recorder named: the system's burn dialog lets the user pick one */
+        STARTUPINFOA si; PROCESS_INFORMATION pi; char full[1300];
+        snprintf(full, sizeof full, "isoburn.exe \"%s\"", j->image);
+        memset(&si, 0, sizeof si); si.cb = sizeof si;
+        if (CreateProcessA(NULL, full, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); say(j, "Windows Disc Image Burner is open: choose the recorder there."); j->result = 0; }
+        else { say(j, "Windows Disc Image Burner (isoburn.exe) is not on this system; Windows 7 and later have it."); j->result = -1; }
+        return;
+    }
+#else
+    const char *d = j->drive[0] ? j->drive : "/dev/sr0";
+    snprintf(cmd, sizeof cmd,
+             "if command -v xorriso >/dev/null 2>&1; then xorriso -as cdrecord -v dev='%s' '%s'; "
+             "elif command -v wodim >/dev/null 2>&1; then wodim -v dev='%s' '%s'; "
+             "elif command -v growisofs >/dev/null 2>&1; then growisofs -dvd-compat -Z '%s'='%s'; "
+             "else echo 'No burning tool found: install xorriso (or wodim or growisofs).'; exit 127; fi", d, j->image, d, j->image, d, j->image);
+#endif
+    int r = run_logged(j, cmd);
+    j->result = r == 0 ? 0 : -1;
+    say(j, r == 0 ? "Burn finished." : "The burning tool reported an error (see above).");
+}
+
+int dt_run(dt_job *j) {
+    j->result = 0; j->done = 0; j->total = 0; j->what[0] = 0;
+    switch (j->op) {
+    case DT_INFO: do_info(j); break;
+    case DT_VERIFY: do_verify(j); break;
+    case DT_TITLES: do_titles(j); break;
+    case DT_RIP: do_rip(j); break;
+    case DT_COPY: do_copy(j); break;
+    case DT_BURN: do_burn(j); break;
+    default: j->result = -1;
+    }
+    return j->result;
+}

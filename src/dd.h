@@ -68,6 +68,7 @@ i64 dd_read(dd_node *, u64 off, void *buf, size_t n);      /* file contents; unr
 int dd_extract(dd_node *, const char *outdir, dd_progress, void *ud); /* file or whole folder; returns #unreadable files, -1 cancelled/error */
 int dd_image(dd_ctx *, const char *out, dd_progress, void *ud);        /* whole medium -> file; returns #bad sectors, -1 error */
 int dd_carve(dd_ctx *, const char *outdir, dd_progress, void *ud);     /* returns #files, -1 error */
+extern u64 dd_split_limit;                                  /* bytes per part when extracting; 0 = do not split */
 void dd_path(dd_node *, char *out, size_t n);              /* "Vol/dir/file" */
 const char *dd_human(u64 n, char *buf);                    /* "1.4 MB" */
 

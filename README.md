@@ -48,6 +48,24 @@ maps. Pick a file or folder and **Extract**, save the whole medium as an ISO wit
 sectors are zero-filled), or **Scan Lost Files** to carve files out of a damaged disc that no longer has
 a readable file system. Use it on the image the Rescue tab just made to see what was saved.
 
+## Disc Tools tab
+
+The third tab covers what a disc utility like DVD Decrypter does, apart from decryption:
+
+- **Disc Info**: size, sector count, media guess (CD, DVD-5, DVD-9), file-system layout, volumes and the kind
+  of content (DVD-Video, Blu-ray, Video CD, DVD-Audio).
+- **Verify**: reads every sector, counts the unreadable ones and prints a CRC-32; with an image chosen, it also
+  compares the disc with that image sector by sector.
+- **List Titles** and **Rip Title** (IFO mode): lists a DVD-Video's titles with chapters, angles, length and size,
+  and copies one title's whole set (`VIDEO_TS.*` plus its `VTS_nn_*` IFO, BUP and VOB files).
+- **Copy Files** (File mode): copies every file of the disc to a folder, optionally splitting files over 4 GB into
+  `name.001`, `name.002`, ... so they fit on FAT32.
+- **Burn Image**: writes the chosen image with the system's own burner: `hdiutil` on macOS, `xorriso`, `wodim` or
+  `growisofs` on Linux, Windows Disc Image Burner (`isoburn.exe`, Windows 7 and later) on Windows.
+
+Copies are exact: a CSS-encrypted DVD stays encrypted, IsoPuzzle has no decryption. Burning is untested on
+real recorders so far.
+
 ## Updates
 
 IsoPuzzle checks the Releases page when it starts and offers a newer version. On a yes it downloads the

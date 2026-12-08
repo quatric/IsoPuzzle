@@ -1,6 +1,7 @@
 /* IsoPuzzle for Windows: plain Win32 controls, same layout as the Mac window. XP and later. */
 #include "app_core.h"
 #include "dd.h"
+#include "dvdtools.h"
 #include "updater.h"
 #include <windows.h>
 #include <commctrl.h>
@@ -10,15 +11,18 @@
 
 enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PAUSE, ID_EXIT,
        ID_LOGP, ID_LOGM, ID_CLEAR, ID_GIVEP, ID_GIVEM, ID_EJECT, ID_DOWN, ID_LOG, ID_MAP, ID_BAR, ID_RAW, ID_FINISH,
-       ID_TABS, ID_BSRC, ID_BOPEN, ID_BFILE, ID_TREE, ID_BEXTRACT, ID_BIMAGE, ID_BCARVE, ID_BCANCEL, ID_BBAR, ID_BSTAT };
+       ID_TABS, ID_BSRC, ID_BOPEN, ID_BFILE, ID_TREE, ID_BEXTRACT, ID_BIMAGE, ID_BCARVE, ID_BCANCEL, ID_BBAR, ID_BSTAT,
+       ID_TSRC, ID_TSRCF, ID_TIMG, ID_TIMGF, ID_TDIR, ID_TDIRC, ID_TTITLE, ID_TDRIVE, ID_TSPLIT, ID_TB1, ID_TB2, ID_TB3, ID_TB4, ID_TB5, ID_TB6, ID_TCANCEL, ID_TOUT, ID_TBAR, ID_TSTAT };
 #define WM_LOG  (WM_APP + 1)
 #define WM_DONE (WM_APP + 2)
 #define WM_BDONE (WM_APP + 3)
 #define WM_UPD   (WM_APP + 4)
+#define WM_TLOG  (WM_APP + 5)
+#define WM_TDONE (WM_APP + 6)
 #define TABH 24
 
 static app_t core;
-static HWND win, tabc, rpage, bpage, parent, bsrc, tree, bextract, bimage, bcarve, bcancel, bbar, bstat, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
+static HWND win, tabc, rpage, bpage, tpage, tsrc, timg, tdirl, ttitle, tdrive, tsplit, tbtn[6], tcancel, tbar, tstat, tout, parent, bsrc, tree, bextract, bimage, bcarve, bcancel, bbar, bstat, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
 static HFONT font;
 static int verbose, give;
 static upd_t upd;
@@ -27,10 +31,14 @@ static volatile int bbusy, bcancelled;
 static struct { volatile u64 done, total; char what[200]; } bprog;
 static struct { int op; dd_node *node; char dst[1100]; volatile int result; } bjob;
 static int upd_asked;
+static dt_job tjob;
+static volatile int tbusy;
+static char tdir[1024];
 
 static void on_log(void *c, const char *m) { (void)c; PostMessageA(win, WM_LOG, 0, (LPARAM)_strdup(m)); }
 static void on_done(void *c) { (void)c; PostMessageA(win, WM_DONE, 0, 0); }
 static void on_update(void *c) { (void)c; PostMessageA(win, WM_UPD, 0, 0); }
+static void tools_log(void *c, const char *l) { (void)c; PostMessageA(win, WM_TLOG, 0, (LPARAM)_strdup(l)); }
 
 static HWND mk(const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id) {
     HWND c = CreateWindowExA(style & WS_BORDER && !strcmp(cls, "EDIT") ? WS_EX_CLIENTEDGE : 0, cls, text,
@@ -45,6 +53,11 @@ static void refresh_drives(void) {
     SendMessageA(src, CB_RESETCONTENT, 0, 0);
     for (int i = 0; i < n; i++) SendMessageA(src, CB_ADDSTRING, 0, (LPARAM)d[i]);
     if (n) SendMessageA(src, CB_SETCURSEL, 0, 0);
+    if (tsrc) {
+        SendMessageA(tsrc, CB_RESETCONTENT, 0, 0);
+        for (int i = 0; i < n; i++) SendMessageA(tsrc, CB_ADDSTRING, 0, (LPARAM)d[i]);
+        if (n) SendMessageA(tsrc, CB_SETCURSEL, 0, 0);
+    }
     if (bsrc) {
         SendMessageA(bsrc, CB_RESETCONTENT, 0, 0);
         for (int i = 0; i < n; i++) SendMessageA(bsrc, CB_ADDSTRING, 0, (LPARAM)d[i]);
@@ -244,11 +257,61 @@ static LRESULT browse_notify(NMHDR *nm) {
     return 0;
 }
 
+/* ---- the Disc Tools tab: disc info, verify, DVD-Video titles, title / file copy, burn an image ---- */
+static void tools_enable(void) {
+    for (int i = 0; i < 6; i++) EnableWindow(tbtn[i], !tbusy);
+    EnableWindow(tcancel, tbusy != 0);
+}
+static void tools_line(const char *s) {   /* one result line, appended to the output box */
+    char *b = malloc(strlen(s) + 3); int len = GetWindowTextLengthA(tout);
+    sprintf(b, "%s\r\n", s);
+    SendMessageA(tout, EM_SETSEL, len, len); SendMessageA(tout, EM_REPLACESEL, 0, (LPARAM)b);
+    free(b);
+}
+static DWORD WINAPI tools_worker(LPVOID p) { (void)p; dt_run(&tjob); PostMessageA(win, WM_TDONE, 0, 0); return 0; }
+static void tools_go(int op) {
+    HANDLE t; char buf[1024];
+    if (tbusy || bbusy || core.busy) { tools_line("Another job is running: wait for it to finish."); return; }
+    memset(&tjob, 0, sizeof tjob);
+    tjob.op = op; tjob.log = tools_log;
+    GetWindowTextA(tsrc, tjob.src, sizeof tjob.src);
+    GetWindowTextA(timg, tjob.image, sizeof tjob.image);
+    snprintf(tjob.dir, sizeof tjob.dir, "%s", tdir);
+    GetWindowTextA(tdrive, tjob.drive, sizeof tjob.drive);
+    GetWindowTextA(ttitle, buf, sizeof buf); tjob.title = atoi(buf);
+    tjob.split = SendMessageA(tsplit, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (op == DT_BURN) {
+        char q[1300]; const char *img = strrchr(tjob.image, '\\');
+        snprintf(q, sizeof q, "Write %s to the disc in %s?\n\nA recordable disc cannot be erased afterwards.", img ? img + 1 : tjob.image, tjob.drive[0] ? tjob.drive : "the drive you choose");
+        if (MessageBoxA(win, q, "Burn image?", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    }
+    tbusy = 1; tools_enable(); SendMessageA(tbar, PBM_SETPOS, 0, 0); SetWindowTextA(tstat, "");
+    t = CreateThread(NULL, 0, tools_worker, NULL, 0, NULL);
+    if (!t) { tbusy = 0; tools_enable(); tools_line("Cannot start the worker thread"); return; }
+    CloseHandle(t);
+    SetTimer(win, 5, 200, NULL);
+}
+static void tools_tick(void) {
+    if (tjob.total) SendMessageA(tbar, PBM_SETPOS, (WPARAM)(tjob.done * 100 / tjob.total), 0);
+    if (tjob.what[0]) SetWindowTextA(tstat, tjob.what);
+}
+static void tools_done(void) { KillTimer(win, 5); tbusy = 0; SendMessageA(tbar, PBM_SETPOS, 0, 0); SetWindowTextA(tstat, ""); tools_enable(); }
+static void tools_command(int id) {
+    char p[1024];
+    switch (id) {
+    case ID_TSRCF: if (pick_file(p)) SetWindowTextA(tsrc, p); break;
+    case ID_TIMGF: if (pick_file(p)) SetWindowTextA(timg, p); break;
+    case ID_TDIRC: if (pick_folder(p)) { snprintf(tdir, sizeof tdir, "%s", p); SetWindowTextA(tdirl, p); } break;
+    case ID_TB1: case ID_TB2: case ID_TB3: case ID_TB4: case ID_TB5: case ID_TB6: tools_go(id - ID_TB1 + 1); break;   /* DT_INFO .. DT_BURN */
+    case ID_TCANCEL: tjob.cancel = 1; break;
+    }
+}
+
 /* ---- updates: asked once, never while a job runs ---- */
 static void offer_update(void) {
     char t[400];
     if (upd_asked) return;
-    if (core.busy || bbusy) { SetTimer(win, 4, 5000, NULL); return; }
+    if (core.busy || bbusy || tbusy) { SetTimer(win, 4, 5000, NULL); return; }
     upd_asked = 1;
     if (upd_can_install(&upd)) {
         snprintf(t, sizeof t, "IsoPuzzle %s is out (you have v%s).\n\nUpdate now? IsoPuzzle restarts when it is done.", upd.tag, APP_VERSION);
@@ -285,24 +348,26 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_EXIT: DestroyWindow(h); break;
         case ID_CLEAR: SetWindowTextA(logv, ""); break;
         case ID_LOGP: case ID_LOGM: case ID_GIVEP: case ID_GIVEM: steppers(LOWORD(w)); break;
-        default: browse_command(LOWORD(w)); break;
+        default: browse_command(LOWORD(w)); tools_command(LOWORD(w)); break;
         }
         return 0;
     case WM_NOTIFY:
         if (((NMHDR *)l)->hwndFrom == tabc && ((NMHDR *)l)->code == TCN_SELCHANGE) {
             int sel = (int)SendMessageA(tabc, TCM_GETCURSEL, 0, 0);
-            ShowWindow(rpage, sel == 0 ? SW_SHOW : SW_HIDE); ShowWindow(bpage, sel == 1 ? SW_SHOW : SW_HIDE);
+            ShowWindow(rpage, sel == 0 ? SW_SHOW : SW_HIDE); ShowWindow(bpage, sel == 1 ? SW_SHOW : SW_HIDE); ShowWindow(tpage, sel == 2 ? SW_SHOW : SW_HIDE);
             return 0;
         }
         return browse_notify((NMHDR *)l);
     case WM_BDONE: browse_done(); return 0;
+    case WM_TLOG: tools_line((char *)l); free((char *)l); return 0;
+    case WM_TDONE: tools_done(); return 0;
     case WM_UPD: update_event(); return 0;
     case WM_LOG: addlog((char *)l); free((char *)l); return 0;
     case WM_DONE: KillTimer(h, 1); refresh(); EnableWindow(startb, TRUE); EnableWindow(pauseb, FALSE); EnableWindow(finishb, FALSE); return 0;
     case WM_TIMER:
-        if (w == 2) poll_disc(); else if (w == 3) browse_tick(); else if (w == 4) { KillTimer(h, 4); offer_update(); } else refresh();
+        if (w == 2) poll_disc(); else if (w == 3) browse_tick(); else if (w == 5) tools_tick(); else if (w == 4) { KillTimer(h, 4); offer_update(); } else refresh();
         return 0;
-    case WM_DESTROY: bcancelled = 1; app_quit(&core); PostQuitMessage(0); return 0;
+    case WM_DESTROY: bcancelled = 1; tjob.cancel = 1; app_quit(&core); PostQuitMessage(0); return 0;
     }
     return DefWindowProcA(h, m, w, l);
 }
@@ -326,9 +391,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     app_init(&core, on_log, on_done, NULL);
     tabc = CreateWindowA(WC_TABCONTROLA, "", WS_CHILD | WS_VISIBLE | TCS_FOCUSNEVER, 0, 0, 480, TABH, win, (HMENU)ID_TABS, inst, NULL);
     SendMessageA(tabc, WM_SETFONT, (WPARAM)font, TRUE);
-    { TCITEMA ti; memset(&ti, 0, sizeof ti); ti.mask = TCIF_TEXT; ti.pszText = (char *)"Rescue"; SendMessageA(tabc, TCM_INSERTITEMA, 0, (LPARAM)&ti); ti.pszText = (char *)"Browse"; SendMessageA(tabc, TCM_INSERTITEMA, 1, (LPARAM)&ti); }
+    { TCITEMA ti; memset(&ti, 0, sizeof ti); ti.mask = TCIF_TEXT; ti.pszText = (char *)"Rescue"; SendMessageA(tabc, TCM_INSERTITEMA, 0, (LPARAM)&ti); ti.pszText = (char *)"Browse"; SendMessageA(tabc, TCM_INSERTITEMA, 1, (LPARAM)&ti); ti.pszText = (char *)"Disc Tools"; SendMessageA(tabc, TCM_INSERTITEMA, 2, (LPARAM)&ti); }
     rpage = CreateWindowA("IsoPage", "", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, TABH, 480, 400, win, NULL, inst, NULL);
     bpage = CreateWindowA("IsoPage", "", WS_CHILD | WS_CLIPCHILDREN, 0, TABH, 480, 400, win, NULL, inst, NULL);
+    tpage = CreateWindowA("IsoPage", "", WS_CHILD | WS_CLIPCHILDREN, 0, TABH, 480, 400, win, NULL, inst, NULL);
     parent = rpage;
     SHGetSpecialFolderPathA(win, core.outdir, CSIDL_DESKTOPDIRECTORY, FALSE);
 
@@ -369,6 +435,31 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     bbar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 368, 460, 10, bpage, (HMENU)ID_BBAR, inst, NULL);
     bstat = mk("STATIC", "Open a disc image, a drive or a device to look inside.", SS_LEFTNOWORDWRAP, 10, 380, 460, 16, ID_BSTAT);
     benable();
+    parent = tpage;
+    mk("STATIC", "Source", 0, 10, 12, 50, 16, 0);
+    tsrc = mk("COMBOBOX", "", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP | WS_VSCROLL, 64, 8, 296, 120, ID_TSRC);
+    btn("File...", 366, 8, 60, ID_TSRCF);
+    mk("STATIC", "Image", 0, 10, 42, 50, 16, 0);
+    timg = mk("EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 64, 38, 296, 22, ID_TIMG);
+    btn("File...", 366, 38, 60, ID_TIMGF);
+    mk("STATIC", "Folder", 0, 10, 72, 50, 16, 0);
+    snprintf(tdir, sizeof tdir, "%s", core.outdir);
+    tdirl = mk("STATIC", tdir, SS_PATHELLIPSIS, 64, 72, 296, 16, ID_TDIR);
+    btn("Change...", 366, 68, 72, ID_TDIRC);
+    mk("STATIC", "Title", 0, 10, 100, 34, 16, 0);
+    ttitle = mk("EDIT", "1", ES_NUMBER | WS_BORDER | WS_TABSTOP, 44, 96, 36, 22, ID_TTITLE);
+    mk("STATIC", "Burn drive", 0, 92, 100, 64, 16, 0);
+    tdrive = mk("EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 158, 96, 90, 22, ID_TDRIVE);
+    tsplit = mk("BUTTON", "Split files over 4 GB", BS_AUTOCHECKBOX | WS_TABSTOP, 264, 98, 200, 18, ID_TSPLIT);
+    { static const char *names[6] = { "Disc Info", "Verify", "List Titles", "Rip Title", "Copy Files", "Burn Image" };
+      static const int xs[6] = { 10, 92, 160, 248, 322, 10 }, ws[6] = { 78, 64, 84, 70, 80, 84 }, ys[6] = { 124, 124, 124, 124, 124, 152 };
+      for (int i = 0; i < 6; i++) tbtn[i] = btn(names[i], xs[i], ys[i], ws[i], ID_TB1 + i); }
+    tcancel = btn("Cancel", 98, 152, 62, ID_TCANCEL);
+    tbar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 184, 460, 10, tpage, (HMENU)ID_TBAR, inst, NULL);
+    tstat = mk("STATIC", "", SS_LEFTNOWORDWRAP, 10, 196, 460, 16, ID_TSTAT);
+    tout = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 216, 460, 174, ID_TOUT);
+    SendMessageA(tout, EM_LIMITTEXT, 1 << 20, 0);
+    tools_enable();
     parent = rpage;
     refresh_drives();
     { char d[64]; app_disc_event(&core, d); }   /* learn which discs are in already */
@@ -377,6 +468,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     ShowWindow(win, show);
 
     MSG msg;
-    while (GetMessageA(&msg, NULL, 0, 0) > 0) { if (!IsDialogMessageA(SendMessageA(tabc, TCM_GETCURSEL, 0, 0) ? bpage : rpage, &msg)) { TranslateMessage(&msg); DispatchMessageA(&msg); } }
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) { if (!IsDialogMessageA(SendMessageA(tabc, TCM_GETCURSEL, 0, 0) == 2 ? tpage : SendMessageA(tabc, TCM_GETCURSEL, 0, 0) == 1 ? bpage : rpage, &msg)) { TranslateMessage(&msg); DispatchMessageA(&msg); } }
     return 0;
 }

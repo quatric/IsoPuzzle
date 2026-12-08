@@ -13,7 +13,7 @@ VERSION=${VERSION:-0.0.0-dev}
 OUT=${OUT:-dist}
 V="-DAPP_VERSION=\"$VERSION\""
 COMMON="-O2 -Wall -Wextra -std=gnu11 -Isrc"
-BROWSE="src/dd_core.c src/fs_iso.c src/fs_udf.c src/fs_hfs.c src/fs_fat.c src/fs_part.c src/updater.c"   # disc browser engine + self-updater
+BROWSE="src/dd_core.c src/fs_iso.c src/fs_udf.c src/fs_hfs.c src/fs_fat.c src/fs_part.c src/dvdtools.c src/updater.c"   # disc browser engine + self-updater
 mkdir -p build
 
 case $1 in
@@ -22,6 +22,7 @@ linux)
   ${CC:-gcc} $COMMON $V src/gui_x11.c src/app_core.c src/rescue.c $BROWSE -lX11 -lpthread -o "$d/IsoPuzzle"
   ${CC:-gcc} $COMMON tests/test_rescue.c src/rescue.c -o build/test_rescue && build/test_rescue
   ${CC:-gcc} $COMMON tests/test_finish.c src/app_core.c src/rescue.c -lpthread -o build/test_finish && build/test_finish
+  ${CC:-gcc} $COMMON tests/test_dvdtools.c src/dvdtools.c src/dd_core.c src/fs_*.c -o build/test_dvdtools && build/test_dvdtools
   ${CC:-gcc} $COMMON -DAPP_VERSION=\"1.0.0\" tests/test_updater.c src/updater.c -lpthread -o build/test_updater && build/test_updater
   ;;
 windows)
@@ -37,6 +38,7 @@ windows)
         -lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luser32 -o "$d/IsoPuzzle.exe"
     $cc $COMMON tests/test_rescue.c src/rescue.c src/aspi.c -static -o "build/test_rescue-$arch.exe"
     $cc $COMMON tests/test_updater.c src/updater.c -static -o "build/test_updater-$arch.exe"
+    $cc $COMMON tests/test_dvdtools.c src/dvdtools.c src/dd_core.c src/fs_*.c -static -o "build/test_dvdtools-$arch.exe"
   done
   ;;
 *) echo "usage: $0 linux|windows" >&2; exit 1 ;;

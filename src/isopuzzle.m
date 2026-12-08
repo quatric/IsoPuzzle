@@ -7,6 +7,7 @@
 #import <Cocoa/Cocoa.h>
 #include "app_core.h"
 #include "dd.h"
+#include "dvdtools.h"
 #include "updater.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -61,6 +62,12 @@ static int progress_cb(void *ud, u64 done, u64 total, const char *what) {
     snprintf(prog.what, sizeof prog.what, "%s", what ? what : "");
     return prog.cancel;
 }
+static dt_job tjob;
+static void tools_log(void *ctx, const char *line) {
+    NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
+    [(id)ctx performSelectorOnMainThread:@selector(toolsLine:) withObject:[NSString stringWithUTF8String:line] waitUntilDone:NO];
+    [p release];
+}
 static void on_update(void *ctx) {
     NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
     [(id)ctx performSelectorOnMainThread:@selector(updateEvent) withObject:nil waitUntilDone:NO];
@@ -92,6 +99,15 @@ static void on_update(void *ctx) {
     dd_node *jobNode;
     NSString *jobDst;
     NSTimer *btimer;
+    /* disc tools tab */
+    NSComboBox *tSrc;
+    NSTextField *tImage, *tDirL, *tTitle, *tDrive, *tStat;
+    NSButton *tSplit, *tBtn[6], *tCancel;
+    NSProgressIndicator *tBar;
+    NSTextView *tOut;
+    NSString *tDir;
+    NSTimer *ttimer;
+    volatile int tbusy;
     /* updates */
     upd_t upd;
     int updManual, updAsked;
@@ -197,6 +213,7 @@ static void on_done(void *ctx) {
     downC = [self check:@"Shutdown" x:325 y:362];
 
     [self buildBrowseTab];
+    [self buildToolsTab];
     NSMenu *mm = [[[NSMenu alloc] init] autorelease];
     NSMenuItem *it = [[[NSMenuItem alloc] init] autorelease];
     NSMenu *sub = [[[NSMenu alloc] initWithTitle:@"IsoPuzzle"] autorelease];
@@ -358,6 +375,102 @@ static void on_done(void *ctx) {
 - (void)browseCarve:(id)s { NSString *dst = [self pickFile:nil save:NO dirs:YES]; if (dst) [self runJob:2 node:NULL dst:dst]; }
 - (void)browseCancel:(id)s { prog.cancel = 1; }
 
+/* ---- the Disc Tools tab: disc info, verify, DVD-Video titles, title / file copy, burn an image ---- */
+- (NSTextField *)field:(int)x y:(int)y w:(int)w {
+    NSTextField *f = [[[NSTextField alloc] initWithFrame:NSMakeRect(x, y, w, 22)] autorelease];
+    [[f cell] setControlSize:NSSmallControlSize]; [f setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+    [root addSubview:f]; return f;
+}
+- (void)buildToolsTab {
+    FlipView *saved = root;
+    FlipView *tr = [[[FlipView alloc] initWithFrame:NSMakeRect(0, 0, 480, 400)] autorelease];
+    NSTabViewItem *ti = [[[NSTabViewItem alloc] initWithIdentifier:@"tools"] autorelease];
+    root = tr;
+    [ti setLabel:@"Disc Tools"]; [ti setView:tr]; [tabs addTabViewItem:ti];
+    [self label:@"Source" x:10 y:12 w:50];
+    tSrc = [[[NSComboBox alloc] initWithFrame:NSMakeRect(64, 8, 296, 24)] autorelease]; [tr addSubview:tSrc];
+    [self button:@"File..." x:366 y:9 w:60 action:@selector(toolsSrcFile:)];
+    [self label:@"Image" x:10 y:40 w:50];
+    tImage = [self field:64 y:37 w:296];
+    [self button:@"File..." x:366 y:37 w:60 action:@selector(toolsImageFile:)];
+    [self label:@"Folder" x:10 y:68 w:50];
+    tDir = [[NSString stringWithUTF8String:core.outdir] retain];
+    tDirL = [self label:tDir x:64 y:68 w:296]; [[tDirL cell] setLineBreakMode:NSLineBreakByTruncatingMiddle];
+    [self button:@"Change..." x:366 y:65 w:72 action:@selector(toolsDir:)];
+    [self label:@"Title" x:10 y:96 w:34];
+    tTitle = [self field:44 y:93 w:36]; [tTitle setStringValue:@"1"];
+    [self label:@"Burn drive" x:92 y:96 w:64];
+    tDrive = [self field:158 y:93 w:90];
+    tSplit = [self check:@"Split files over 4 GB" x:264 y:95]; [tSplit setFrame:NSMakeRect(264, 95, 200, 18)];
+    NSString *names[6] = { @"Disc Info", @"Verify", @"List Titles", @"Rip Title", @"Copy Files", @"Burn Image" };
+    int xs[6] = { 10, 92, 160, 248, 322, 10 }, ws[6] = { 78, 64, 84, 70, 80, 84 }, ys[6] = { 124, 124, 124, 124, 124, 152 };
+    for (int i = 0; i < 6; i++) tBtn[i] = [self button:names[i] x:xs[i] y:ys[i] w:ws[i] action:@selector(toolsGo:)];
+    for (int i = 0; i < 6; i++) [tBtn[i] setTag:i + 1];   /* DT_INFO.. in the same order */
+    tCancel = [self button:@"Cancel" x:98 y:152 w:62 action:@selector(toolsCancel:)]; [tCancel setEnabled:NO];
+    tBar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 184, 460, 10)] autorelease];
+    [tBar setIndeterminate:NO]; [tBar setMinValue:0]; [tBar setMaxValue:100]; [tr addSubview:tBar];
+    tStat = [self label:@"" x:10 y:196 w:460];
+    [[tStat cell] setControlSize:NSSmallControlSize]; [tStat setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 216, 460, 174)] autorelease];
+    [sv setHasVerticalScroller:YES]; [sv setBorderType:NSBezelBorder];
+    tOut = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 440, 174)] autorelease];
+    [tOut setEditable:NO]; [tOut setVerticallyResizable:YES]; [tOut setAutoresizingMask:NSViewWidthSizable];
+    [tOut setMaxSize:NSMakeSize(1e7, 1e7)]; [[tOut textContainer] setWidthTracksTextView:YES];
+    [tOut setFont:[NSFont userFixedPitchFontOfSize:10]]; [tOut setBackgroundColor:[NSColor whiteColor]];
+    [sv setDocumentView:tOut]; [tr addSubview:sv];
+    root = saved;
+}
+- (void)toolsLine:(NSString *)s {
+    NSDictionary *a = [NSDictionary dictionaryWithObjectsAndKeys:[NSFont userFixedPitchFontOfSize:10], NSFontAttributeName, nil];
+    [[tOut textStorage] appendAttributedString:[[[NSAttributedString alloc] initWithString:[s stringByAppendingString:@"\n"] attributes:a] autorelease]];
+    [tOut scrollRangeToVisible:NSMakeRange([[tOut string] length], 0)];
+}
+- (void)toolsSrcFile:(id)s { NSString *f = [self pickFile:nil save:NO dirs:NO]; if (f) [tSrc setStringValue:f]; }
+- (void)toolsImageFile:(id)s { NSString *f = [self pickFile:nil save:NO dirs:NO]; if (f) [tImage setStringValue:f]; }
+- (void)toolsDir:(id)s {
+    NSString *f = [self pickFile:nil save:NO dirs:YES];
+    if (f) { [tDir release]; tDir = [f retain]; [tDirL setStringValue:f]; }
+}
+- (void)toolsEnable {
+    for (int i = 0; i < 6; i++) [tBtn[i] setEnabled:!tbusy];
+    [tCancel setEnabled:tbusy != 0];
+}
+- (void)toolsGo:(id)sender {
+    int op = (int)[sender tag];
+    if (tbusy || bbusy || core.busy) { [self toolsLine:@"Another job is running: wait for it to finish."]; return; }
+    memset(&tjob, 0, sizeof tjob);
+    tjob.op = op; tjob.log = tools_log; tjob.ctx = self;
+    snprintf(tjob.src, sizeof tjob.src, "%s", [[tSrc stringValue] UTF8String]);
+    snprintf(tjob.image, sizeof tjob.image, "%s", [[tImage stringValue] UTF8String]);
+    snprintf(tjob.dir, sizeof tjob.dir, "%s", [tDir UTF8String]);
+    snprintf(tjob.drive, sizeof tjob.drive, "%s", [[tDrive stringValue] UTF8String]);
+    tjob.title = [tTitle intValue]; tjob.split = [tSplit state] == NSOnState;
+    if (op == DT_BURN) {
+        if (NSRunAlertPanel(@"Burn image?", @"Write %@ to the disc in %@? A recordable disc cannot be erased afterwards.", @"Burn", @"Cancel", nil,
+                            [[tImage stringValue] lastPathComponent], [[tDrive stringValue] length] ? [tDrive stringValue] : @"the drive you choose") != NSAlertDefaultReturn) return;
+    }
+    tbusy = 1; [self toolsEnable];
+    [tBar setDoubleValue:0]; [tStat setStringValue:@""];
+    ttimer = [[NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(toolsTick) userInfo:nil repeats:YES] retain];
+    [NSThread detachNewThreadSelector:@selector(toolsMain:) toTarget:self withObject:nil];
+}
+- (void)toolsMain:(id)o {
+    NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
+    dt_run(&tjob);
+    [self performSelectorOnMainThread:@selector(toolsDone) withObject:nil waitUntilDone:NO];
+    [p release];
+}
+- (void)toolsTick {
+    if (tjob.total) [tBar setDoubleValue:(double)tjob.done * 100.0 / (double)tjob.total];
+    if (tjob.what[0]) [tStat setStringValue:[NSString stringWithUTF8String:tjob.what]];
+}
+- (void)toolsDone {
+    [ttimer invalidate]; [ttimer release]; ttimer = nil;
+    tbusy = 0; [tBar setDoubleValue:0]; [tStat setStringValue:@""];
+    [self toolsEnable];
+}
+- (void)toolsCancel:(id)s { tjob.cancel = 1; }
+
 /* ---- updates ---- */
 - (void)startUpdateCheck:(BOOL)manual {
     if (upd.state == UPD_CHECKING || upd.state == UPD_INSTALLING) return;
@@ -368,7 +481,7 @@ static void on_done(void *ctx) {
 - (void)checkUpdates:(id)s { updAsked = 0; [self startUpdateCheck:YES]; }
 - (void)offerUpdate {
     if (updAsked) return;
-    if (core.busy || bbusy) { [self performSelector:@selector(offerUpdate) withObject:nil afterDelay:5.0]; return; }   /* never in the middle of a job */
+    if (core.busy || bbusy || tbusy) { [self performSelector:@selector(offerUpdate) withObject:nil afterDelay:5.0]; return; }   /* never in the middle of a job */
     updAsked = 1;
     NSString *head = [NSString stringWithFormat:@"IsoPuzzle %s is out (you have v%s).", upd.tag, APP_VERSION];
     if (upd_can_install(&upd)) {
@@ -398,6 +511,9 @@ static void on_done(void *ctx) {
     [src removeAllItems];
     for (int i = 0; i < n; i++) [src addItemWithObjectValue:[NSString stringWithUTF8String:d[i]]];
     if (n && ![[src stringValue] length]) [src selectItemAtIndex:0];
+    [tSrc removeAllItems];
+    for (int i = 0; i < n; i++) [tSrc addItemWithObjectValue:[NSString stringWithUTF8String:d[i]]];
+    if (n && ![[tSrc stringValue] length]) [tSrc selectItemAtIndex:0];
     [bsrc removeAllItems];
     for (int i = 0; i < n; i++) [bsrc addItemWithObjectValue:[NSString stringWithUTF8String:d[i]]];
     if (n && ![[bsrc stringValue] length]) [bsrc selectItemAtIndex:0];
@@ -478,7 +594,7 @@ static void on_done(void *ctx) {
     [self refresh]; [startB setEnabled:YES]; [pauseB setEnabled:NO]; [finishB setEnabled:NO];
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
-    prog.cancel = 1; app_quit(&core);
+    prog.cancel = 1; tjob.cancel = 1; app_quit(&core);
     return NSTerminateNow;
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }

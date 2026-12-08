@@ -579,6 +579,7 @@ static void safe_name(const char *in, char *out, size_t cap) {
     out[o] = 0;
     if (!o || !strcmp(out, ".") || !strcmp(out, "..")) strcpy(out, "_");
 }
+u64 dd_split_limit;   /* 0: write every file whole; else files bigger than this are written as name.001, name.002, ... */
 struct ex { dd_progress cb; void *ud; u64 done, total; int bad, stop; };
 
 static u64 tree_size(dd_node *n) {
@@ -598,11 +599,15 @@ static void extract_rec(dd_node *n, const char *dir, struct ex *e, int depth) {
         for (dd_node *k = n->child; k && !e->stop; k = k->next) extract_rec(k, dst, e, depth + 1);
         return;
     }
+    int split = dd_split_limit && n->size > dd_split_limit, part = 1;
+    u64 inpart = 0;
+    if (split) { size_t l = strlen(dst); snprintf(dst + l, sizeof dst - l, ".%03d", part); }
     FILE *o = u_fopen(dst, "wb");
     if (!o) { e->bad++; return; }
     static u8 buf[1 << 16]; int fbad = 0;
     for (u64 off = 0; off < n->size && !e->stop; ) {
         size_t want = n->size - off < sizeof buf ? (size_t)(n->size - off) : sizeof buf;
+        if (split && want > dd_split_limit - inpart) want = (size_t)(dd_split_limit - inpart);
         i64 g = dd_read(n, off, buf, want);
         if (g != (i64)want) { /* retry sector by sector, zero-fill what cannot be read */
             for (size_t p = 0; p < want; p += 2048) {
@@ -612,15 +617,29 @@ static void extract_rec(dd_node *n, const char *dir, struct ex *e, int depth) {
             }
         }
         fwrite(buf, 1, want, o);
-        off += want; e->done += want;
+        off += want; e->done += want; inpart += want;
+        if (split && inpart >= dd_split_limit && off < n->size) {   /* the next part */
+            fclose(o); inpart = 0;
+            snprintf(dst + strlen(dst) - 3, 4, "%03d", ++part % 1000);
+            o = u_fopen(dst, "wb");
+            if (!o) { e->bad++; return; }
+        }
         if (e->cb && e->cb(e->ud, e->done, e->total, n->name)) e->stop = 1;
     }
     fclose(o);
     e->bad += fbad;
 }
+static void mkdirs(const char *path) {   /* mkdir -p */
+    char t[4096]; size_t n = strlen(path);
+    if (n >= sizeof t) return;
+    memcpy(t, path, n + 1);
+    for (size_t i = 1; i < n; i++)
+        if ((t[i] == '/' || t[i] == '\\') && t[i - 1] != ':' && t[i - 1] != '/' && t[i - 1] != '\\') { char c = t[i]; t[i] = 0; MKDIR(t); t[i] = c; }
+    MKDIR(t);
+}
 int dd_extract(dd_node *n, const char *outdir, dd_progress cb, void *ud) {
     struct ex e = {cb, ud, 0, 0, 0, 0};
-    MKDIR(outdir);
+    mkdirs(outdir);
     e.total = tree_size(n);
     if (n->parent == NULL) { for (dd_node *k = n->child; k && !e.stop; k = k->next) extract_rec(k, outdir, &e, 0); }
     else extract_rec(n, outdir, &e, 0);
