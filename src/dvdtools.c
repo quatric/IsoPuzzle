@@ -165,14 +165,15 @@ static void css_begin(dt_job *j) {
  * inside the VOB files that no navigation data points at, so a player never plays them but a drive that is asked
  * to read them stalls or fails. The IFO's cell address table lists the sectors that are used: with Skip on,
  * anything outside those cells is not read, and is written as zeros so every sector keeps its address. ---- */
-struct cells { dd_node *n; int cnt; u32 (*r)[2]; };   /* cnt 0: no table, read everything; r: used ranges, in sectors of the file */
+struct cells { dd_node *n; int cnt; u32 (*r)[2]; u32 *dead; int fails; };   /* dead[i]: from this sector on, cell i is given up */   /* cnt 0: no table, read everything; r: used ranges, in sectors of the file */
 static struct cells ccache[64]; static int ncc, skip_on; static u64 skipped;
-static void cells_free(void) { for (int i = 0; i < ncc; i++) free(ccache[i].r); ncc = 0; }
+static int dead_cells;
+static void cells_free(void) { for (int i = 0; i < ncc; i++) { free(ccache[i].r); free(ccache[i].dead); } ncc = 0; }
 static struct cells *cells_for(dd_node *n) {
     char ifo[24]; int vts = 0, k = -1; size_t adt_off, len = 0; u64 set_off = 0;
     for (int i = 0; i < ncc; i++) if (ccache[i].n == n) return &ccache[i];
     if (ncc == 64) cells_free();
-    struct cells *c = &ccache[ncc++]; c->n = n; c->cnt = 0; c->r = NULL;
+    struct cells *c = &ccache[ncc++]; c->n = n; c->cnt = 0; c->r = NULL; c->dead = NULL; c->fails = 0;
     dd_node *dir = n->parent;
     if (!dir) return c;
     if (ieq(n->name, "VIDEO_TS.VOB")) { snprintf(ifo, sizeof ifo, "VIDEO_TS.IFO"); adt_off = 0xD8; }
@@ -201,15 +202,21 @@ static struct cells *cells_for(dd_node *n) {
                     if (a <= z && z < fs1) { c->r[c->cnt][0] = a - fs0; c->r[c->cnt][1] = z - fs0; c->cnt++; }
                 }
                 if (!c->cnt) { free(c->r); c->r = NULL; }
+                else { c->dead = malloc(c->cnt * sizeof *c->dead); for (int i = 0; c->dead && i < c->cnt; i++) c->dead[i] = 0xFFFFFFFFu; }
             }
         }
     }
     free(b);
     return c;
 }
+/* the cell holding a sector, or -1 */
+static int cell_of(const struct cells *c, u64 sec) {
+    for (int i = 0; i < c->cnt; i++) if (sec >= c->r[i][0] && sec <= c->r[i][1]) return i;
+    return -1;
+}
 static int used(const struct cells *c, u64 sec) {
-    for (int i = 0; i < c->cnt; i++) if (sec >= c->r[i][0] && sec <= c->r[i][1]) return 1;
-    return 0;
+    int k = cell_of(c, sec);
+    return k >= 0 && (!c->dead || sec < c->dead[k]);
 }
 static i64 vob_hook(dd_node *n, u64 off, void *buf, size_t len) {
     if (!is_vob(n)) return -2;
@@ -223,14 +230,21 @@ static i64 vob_hook(dd_node *n, u64 off, void *buf, size_t len) {
         else {
             r = css_read(n, off + i * 2048, (unsigned char *)buf + i * 2048, (j - i) * 2048);
             if (r == -2) r = dd_read(n, off + i * 2048, (unsigned char *)buf + i * 2048, (j - i) * 2048);
-            if (r != (i64)((j - i) * 2048)) return r < 0 ? -1 : (i64)(i * 2048) + r;
+            if (r == (i64)((j - i) * 2048)) c->fails = 0;
+            else {
+                /* A cell the navigation commands skip is full of sectors the drive cannot read (X-Project). One
+                 * sector at a time (the caller retries that way), 16 failures in a row give up the rest of the cell. */
+                int k = cell_of(c, s0 + i);
+                if (j - i == 1 && k >= 0 && c->dead && ++c->fails >= 16) { c->dead[k] = (u32)(s0 + i + 1); c->fails = 0; dead_cells++; }
+                return r < 0 ? -1 : (i64)(i * 2048) + r;
+            }
         }
         i = j;
     }
     return (i64)len;
 }
 static void hooks_begin(dt_job *j) {
-    css.h = NULL; skip_on = j->skipbad; skipped = 0;
+    css.h = NULL; skip_on = j->skipbad; skipped = 0; dead_cells = 0;
     css_begin(j);
     if (css.h || skip_on) dd_read_hook = vob_hook;
 }
@@ -238,6 +252,7 @@ static void hooks_end(dt_job *j) {
     dd_read_hook = NULL;
     if (css.h) { css.close(css.h); css.h = NULL; }
     cells_free();
+    if (skip_on && dead_cells) say(j, "Gave up on the rest of %d cell(s) after repeated read errors (a cell full of bad sectors, as X-Project discs have): zeros in the copy.", dead_cells);
     if (skip_on && skipped) say(j, "Left out %llu sector(s) that no cell of the IFO uses (unused space or a bad-sector protection such as ARccOS or X-Project); they are zeros in the copy.", (unsigned long long)skipped);
 }
 /* any sector of the first VOB whose PES header carries the scrambling-control bits */
@@ -320,6 +335,11 @@ static void do_info(dt_job *j) {
     }
     dd_close(c);
 }
+static int main_title(const dt_title *t, int cnt) {   /* 1-based: the longest, the first of equals */
+    int best = 0, bs = -1;
+    for (int i = 0; i < cnt; i++) if (t[i].secs > bs) { bs = t[i].secs; best = i + 1; }
+    return best;
+}
 static void do_titles(dt_job *j) {
     dd_ctx *c = open_src(j); dt_title t[100]; struct vtsctx v = { NULL, NULL, -1, 0 };
     if (!c) { j->result = -1; return; }
@@ -333,9 +353,10 @@ static void do_titles(dt_job *j) {
         for (int i = 0; i < cnt; i++) {
             char len[16] = "--:--:--", sz[32];
             if (t[i].secs >= 0) snprintf(len, sizeof len, "%02d:%02d:%02d", t[i].secs / 3600, t[i].secs / 60 % 60, t[i].secs % 60);
-            say(j, "  Title %2d  set %02d  %3d chapter%s  %d angle%s  %s  %s", i + 1, t[i].vts, t[i].chapters, t[i].chapters == 1 ? " " : "s",
-                t[i].angles, t[i].angles == 1 ? " " : "s", len, dd_human(vts_vob_bytes(dir, t[i].vts), sz));
+            say(j, "  Title %2d  set %02d  %3d chapter%s  %d angle%s  %s  %s%s", i + 1, t[i].vts, t[i].chapters, t[i].chapters == 1 ? " " : "s",
+                t[i].angles, t[i].angles == 1 ? " " : "s", len, dd_human(vts_vob_bytes(dir, t[i].vts), sz), i + 1 == main_title(t, cnt) ? "  <- longest" : "");
         }
+        if (cnt >= 30) say(j, "%d titles is far more than a normal disc has: the extra ones are probably decoys (Disney X-Project lists about 99). Rip Title with title 0 picks the longest, %d.", cnt, main_title(t, cnt));
         say(j, "Rip Title copies a title's whole set (the IFO, BUP and VOB files) with the menus' VIDEO_TS files.");
     }
     free(vmg); free(v.buf); dd_close(c);
@@ -346,6 +367,7 @@ static void do_rip(dt_job *j) {
     dd_node *dir = video_ts(c); size_t n = 0; unsigned char *vmg = dir ? load(child_named(dir, "VIDEO_TS.IFO"), &n) : NULL;
     if (!vmg) { say(j, "No DVD-Video structure on this disc."); j->result = -1; dd_close(c); return; }
     int cnt = dt_parse_titles(vmg, n, NULL, NULL, t, 100);
+    if (j->title == 0 && cnt > 0) { j->title = main_title(t, cnt); say(j, "Title 0: using the longest title, %d.", j->title); }
     if (j->title < 1 || j->title > cnt) { say(j, "Title %d does not exist (the disc has %d). Use List Titles.", j->title, cnt); j->result = -1; }
     else if (!j->dir[0]) { say(j, "Choose an output folder."); j->result = -1; }
     else {

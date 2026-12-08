@@ -72,8 +72,12 @@ and on the disc; that is yours to check. **Skip ARccOS sectors** (also on by def
 puts unreadable or booby-trapped sectors inside the VOB files where no menu or title points, so a drive stalls or
 errors when something tries to read them. With it on, Rip Title and Copy Files read only the sectors the IFO's
 cell address tables use and write zeros for the rest, so every sector keeps its address and the output plays
-the same. It cannot help with a bad sector inside a cell, and it has only been tested on a hand-built disc
-image, not on a protected disc. Everything else is copied exactly. Burning is untested on real
+the same. X-Project goes further: it lists about 99 decoy titles (List Titles marks the longest, and Rip Title with
+title 0 picks it) and fills cells with bad sectors that the disc's navigation commands skip, so they are in
+the cell tables. For those, after 16 unreadable sectors in a row IsoPuzzle gives up on the rest of that cell
+instead of retrying each sector, and writes zeros. A bad sector in a cell that really is part of the movie is
+handled the same way, so a damaged disc loses the rest of that cell; turn the option off for those. All of this has
+only been tested on hand-built disc images, not on protected discs. Everything else is copied exactly. Burning is untested on real
 recorders so far.
 
 ## Updates
