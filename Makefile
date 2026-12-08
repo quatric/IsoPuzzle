@@ -14,6 +14,8 @@ CFLAGS  += -O2 -Wall -Wextra -std=gnu11 -Isrc -DAPP_VERSION=\"$(VERSION)\" $(ARC
 BUILD   = build
 APP     = $(BUILD)/IsoPuzzle.app
 CORE    = $(BUILD)/rescue.o $(BUILD)/app_core.o
+# the disc browser (discdig's engine) and the self-updater, linked into the GUI only
+EXTRA   = $(addprefix $(BUILD)/,dd_core.o fs_iso.o fs_udf.o fs_hfs.o fs_fat.o fs_part.o updater.o)
 
 all: app
 
@@ -26,11 +28,14 @@ $(BUILD)/rescue.o: src/rescue.c src/rescue.h | $(BUILD)
 $(BUILD)/app_core.o: src/app_core.c src/app_core.h src/rescue.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/%.o: src/%.c src/dd.h src/updater.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # the Cocoa source is written for the oldest AppKit (manual retain/release, no blocks), so it is
 # compiled without ARC
-$(BUILD)/isopuzzle: src/isopuzzle.m $(CORE)
+$(BUILD)/isopuzzle: src/isopuzzle.m $(CORE) $(EXTRA)
 	$(CC) $(CFLAGS) -fno-objc-arc -c src/isopuzzle.m -o $(BUILD)/isopuzzle.o
-	$(CC) $(CFLAGS) $(BUILD)/isopuzzle.o $(CORE) -framework Cocoa -o $@
+	$(CC) $(CFLAGS) $(BUILD)/isopuzzle.o $(CORE) $(EXTRA) -framework Cocoa -o $@
 
 app: $(BUILD)/isopuzzle resources/Info.plist resources/AppIcon.icns
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
@@ -45,9 +50,13 @@ $(BUILD)/test_rescue: tests/test_rescue.c $(BUILD)/rescue.o | $(BUILD)
 $(BUILD)/test_finish: tests/test_finish.c $(CORE) | $(BUILD)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(BUILD)/test_rescue $(BUILD)/test_finish
+$(BUILD)/test_updater: tests/test_updater.c $(BUILD)/updater.o | $(BUILD)
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(BUILD)/test_rescue $(BUILD)/test_finish $(BUILD)/test_updater
 	$(BUILD)/test_rescue
 	$(BUILD)/test_finish
+	$(BUILD)/test_updater
 
 install: all
 	cp -R "$(APP)" /Applications/

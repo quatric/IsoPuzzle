@@ -56,7 +56,7 @@ libs_for() {
 }
 $T-gcc -isysroot "$SDK" -mmacosx-version-min=10.3 -O2 -c scripts/legacy-ppc-runtime.c -o "$B/ppc-runtime.o"
 
-SRC="src/rescue.c src/app_core.c"
+SRC="src/rescue.c src/app_core.c src/dd_core.c src/fs_iso.c src/fs_udf.c src/fs_hfs.c src/fs_fat.c src/fs_part.c src/updater.c"
 for arch in ppc i386; do
   CC=$(cc_for $arch)
   O=$B/$arch; mkdir -p "$O"

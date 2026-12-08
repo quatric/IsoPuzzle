@@ -40,6 +40,24 @@ It can also start straight away from a terminal: `IsoPuzzle <drive or image file
 Not done: C2 error pointers, drive read-offset calibration and AccurateRip-style verification for
 Audio CDs, and reading the table of contents (so no per-track split).
 
+## Browse tab
+
+The second tab looks inside a disc, a drive or an image file (ISO, BIN/CUE, MDS, NRG, IMG/CCD) without
+mounting it: ISO 9660 with Joliet and Rock Ridge, UDF, HFS, HFS+ and FAT, behind MBR, GPT and Apple partition
+maps. Pick a file or folder and **Extract**, save the whole medium as an ISO with **Save Image** (unreadable
+sectors are zero-filled), or **Scan Lost Files** to carve files out of a damaged disc that no longer has
+a readable file system. Use it on the image the Rescue tab just made to see what was saved.
+
+## Updates
+
+IsoPuzzle checks the Releases page when it starts and offers a newer version. On a yes it downloads the
+archive for your system, checks it against `SHA256SUMS.txt`, swaps it in after the app exits and starts it
+again. It needs `curl` for that (every current macOS, Linux and Windows 10 or later has it); where it is
+missing, the install cannot be replaced (a read-only folder) or the system is too old for GitHub's TLS
+(Mac OS X 10.3 to 10.5, Windows 98 to 7), it offers the download page instead, or says nothing at all when
+the check itself cannot run. Development builds never check. On the Mac, IsoPuzzle > Check for Updates asks
+on demand.
+
 ## Download
 
 Builds are on the [Releases](https://github.com/quatric/IsoPuzzle/releases) page.

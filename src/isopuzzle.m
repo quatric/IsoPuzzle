@@ -6,6 +6,8 @@
  */
 #import <Cocoa/Cocoa.h>
 #include "app_core.h"
+#include "dd.h"
+#include "updater.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -42,6 +44,28 @@
 }
 @end
 
+/* a row of the disc browser: one node of the dd_* tree, its children wrapped on first use */
+@interface DDItem : NSObject {
+@public
+    dd_node *n;
+    NSMutableArray *kids;
+}
+@end
+@implementation DDItem
+- (void)dealloc { [kids release]; [super dealloc]; }
+@end
+static struct { volatile u64 done, total; char what[200]; volatile int cancel; } prog;
+static int progress_cb(void *ud, u64 done, u64 total, const char *what) {
+    (void)ud;
+    prog.done = done; prog.total = total;
+    snprintf(prog.what, sizeof prog.what, "%s", what ? what : "");
+    return prog.cancel;
+}
+static void on_update(void *ctx) {
+    NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
+    [(id)ctx performSelectorOnMainThread:@selector(updateEvent) withObject:nil waitUntilDone:NO];
+    [p release];
+}
 @interface IsoApp : NSObject {
     app_t core;
     NSWindow *win;
@@ -54,6 +78,23 @@
     NSButton *startB, *pauseB, *finishB, *ejectC, *downC, *rawC;
     NSStepper *logStep, *giveStep;
     NSTimer *timer;
+    NSTabView *tabs;
+    /* browse tab */
+    NSComboBox *bsrc;
+    NSOutlineView *ov;
+    NSTextField *bstat;
+    NSProgressIndicator *bbar;
+    NSButton *bExtract, *bImage, *bCarve, *bCancel;
+    dd_ctx *ddctx;
+    NSMutableArray *topItems;
+    volatile int bbusy;
+    int jobOp, jobResult;
+    dd_node *jobNode;
+    NSString *jobDst;
+    NSTimer *btimer;
+    /* updates */
+    upd_t upd;
+    int updManual, updAsked;
 }
 @end
 
@@ -100,12 +141,15 @@ static void on_done(void *ctx) {
     app_init(&core, on_log, on_done, self);
     snprintf(core.outdir, sizeof core.outdir, "%s", [[NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"] UTF8String]);
 
-    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 480, 400)
+    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 510, 456)
                                       styleMask:NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
                                         backing:NSBackingStoreBuffered defer:NO];
     [win setTitle:@"IsoPuzzle " @APP_VERSION];
     root = [[[FlipView alloc] initWithFrame:NSMakeRect(0, 0, 480, 400)] autorelease];
-    [win setContentView:root];
+    tabs = [[[NSTabView alloc] initWithFrame:NSMakeRect(0, 0, 510, 456)] autorelease];
+    { NSTabViewItem *ti = [[[NSTabViewItem alloc] initWithIdentifier:@"rescue"] autorelease];
+      [ti setLabel:@"Rescue"]; [ti setView:root]; [tabs addTabViewItem:ti]; }
+    [win setContentView:tabs];
 
     [self box:@"Source" x:10 y:6 w:290 h:96];
     [self box:@"" x:10 y:108 w:290 h:52];
@@ -152,15 +196,18 @@ static void on_done(void *ctx) {
     ejectC = [self check:@"Eject" x:325 y:340];
     downC = [self check:@"Shutdown" x:325 y:362];
 
+    [self buildBrowseTab];
     NSMenu *mm = [[[NSMenu alloc] init] autorelease];
     NSMenuItem *it = [[[NSMenuItem alloc] init] autorelease];
     NSMenu *sub = [[[NSMenu alloc] initWithTitle:@"IsoPuzzle"] autorelease];
     [mm addItem:it];
+    { NSMenuItem *ui = [sub addItemWithTitle:@"Check for Updates..." action:@selector(checkUpdates:) keyEquivalent:@""]; [ui setTarget:self]; }
     [sub addItemWithTitle:@"Quit IsoPuzzle" action:@selector(terminate:) keyEquivalent:@"q"];
     [it setSubmenu:sub]; [NSApp setMainMenu:mm];
 
     [win center]; [win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
     [self refreshDrives];
+    [self startUpdateCheck:NO];
     { char d[64]; app_disc_event(&core, d); }   /* learn which discs are in already */
     [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(pollDisc) userInfo:nil repeats:YES];
 
@@ -173,11 +220,187 @@ static void on_done(void *ctx) {
     }
 }
 
+/* ---- the Browse tab: look inside a disc, image or device, pull files out, image it, scan for lost files ---- */
+- (void)buildBrowseTab {
+    FlipView *saved = root;
+    FlipView *br = [[[FlipView alloc] initWithFrame:NSMakeRect(0, 0, 480, 400)] autorelease];
+    NSTabViewItem *ti = [[[NSTabViewItem alloc] initWithIdentifier:@"browse"] autorelease];
+    root = br;
+    [ti setLabel:@"Browse"]; [ti setView:br]; [tabs addTabViewItem:ti];
+    bsrc = [[[NSComboBox alloc] initWithFrame:NSMakeRect(10, 8, 290, 24)] autorelease]; [br addSubview:bsrc];
+    [self button:@"Open" x:306 y:9 w:52 action:@selector(browseOpen:)];
+    [self button:@"File..." x:362 y:9 w:60 action:@selector(browseFile:)];
+    NSScrollView *sc = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 40, 460, 290)] autorelease];
+    [sc setHasVerticalScroller:YES]; [sc setBorderType:NSBezelBorder];
+    ov = [[[NSOutlineView alloc] initWithFrame:NSMakeRect(0, 0, 440, 290)] autorelease];
+    NSString *ids[3] = { @"name", @"size", @"kind" }, *titles[3] = { @"Name", @"Size", @"Kind" };
+    int widths[3] = { 270, 80, 70 };
+    for (int i = 0; i < 3; i++) {
+        NSTableColumn *tc = [[[NSTableColumn alloc] initWithIdentifier:ids[i]] autorelease];
+        [[tc headerCell] setStringValue:titles[i]]; [tc setWidth:widths[i]]; [tc setEditable:NO];
+        [ov addTableColumn:tc];
+        if (i == 0) [ov setOutlineTableColumn:tc];
+    }
+    [ov setDataSource:(id)self]; [ov setAllowsMultipleSelection:NO];
+    [sc setDocumentView:ov]; [br addSubview:sc];
+    bExtract = [self button:@"Extract..." x:10 y:338 w:78 action:@selector(browseExtract:)];
+    bImage = [self button:@"Save Image..." x:92 y:338 w:96 action:@selector(browseImage:)];
+    bCarve = [self button:@"Scan Lost Files..." x:192 y:338 w:118 action:@selector(browseCarve:)];
+    bCancel = [self button:@"Cancel" x:410 y:338 w:60 action:@selector(browseCancel:)];
+    [bExtract setEnabled:NO]; [bImage setEnabled:NO]; [bCarve setEnabled:NO]; [bCancel setEnabled:NO];
+    bbar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 368, 460, 10)] autorelease];
+    [bbar setIndeterminate:NO]; [bbar setMinValue:0]; [bbar setMaxValue:100]; [br addSubview:bbar];
+    bstat = [self label:@"Open a disc image, a drive or a device to look inside." x:10 y:380 w:460];
+    [[bstat cell] setControlSize:NSSmallControlSize]; [bstat setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+    root = saved;
+}
+- (NSArray *)kidsOf:(DDItem *)it {
+    dd_node *p = it ? it->n : &ddctx->root;
+    NSMutableArray **slot = it ? &it->kids : &topItems;
+    if (!*slot) {
+        if (it) dd_expand(p);
+        *slot = [[NSMutableArray alloc] init];
+        for (dd_node *k = p->child; k; k = k->next) {
+            DDItem *i = [[[DDItem alloc] init] autorelease]; i->n = k; [*slot addObject:i];
+        }
+    }
+    return *slot;
+}
+- (int)outlineView:(NSOutlineView *)v numberOfChildrenOfItem:(id)item { return ddctx ? (int)[[self kidsOf:item] count] : 0; }
+- (id)outlineView:(NSOutlineView *)v child:(int)i ofItem:(id)item { return [[self kidsOf:item] objectAtIndex:i]; }
+- (BOOL)outlineView:(NSOutlineView *)v isItemExpandable:(id)item { return ((DDItem *)item)->n->isdir != 0; }
+- (BOOL)outlineView:(NSOutlineView *)v shouldExpandItem:(id)item { return !bbusy; }
+- (id)outlineView:(NSOutlineView *)v objectValueForTableColumn:(NSTableColumn *)c byItem:(id)item {
+    dd_node *n = ((DDItem *)item)->n; char h[32];
+    if ([[c identifier] isEqual:@"name"]) return [NSString stringWithUTF8String:n->name];
+    if ([[c identifier] isEqual:@"size"]) return n->isdir ? @"" : [NSString stringWithUTF8String:dd_human(n->size, h)];
+    return n->isdir ? (n->parent && n->parent->parent ? @"Folder" : @"Volume") : @"File";
+}
+- (void)browseEnable {
+    BOOL on = ddctx && !bbusy;
+    [bExtract setEnabled:on]; [bImage setEnabled:on]; [bCarve setEnabled:on]; [bCancel setEnabled:bbusy != 0];
+}
+- (void)browsePath:(NSString *)path {
+    char err[256];
+    if (bbusy) return;
+    dd_ctx *c = dd_open([path fileSystemRepresentation], err, sizeof err);
+    if (!c) { NSRunAlertPanel(@"Cannot open", @"%@", @"OK", nil, nil, [NSString stringWithUTF8String:err]); return; }
+    [ov reloadData];                         /* drop the old rows before their nodes go */
+    [topItems release]; topItems = nil;
+    dd_close(ddctx); ddctx = c;
+    [bsrc setStringValue:path];
+    [bstat setStringValue:[NSString stringWithUTF8String:c->info]];
+    [ov reloadData];
+    for (unsigned i = 0; i < [[self kidsOf:nil] count]; i++) [ov expandItem:[[self kidsOf:nil] objectAtIndex:i]];
+    [self browseEnable];
+}
+- (void)browseOpen:(id)s { if ([[bsrc stringValue] length]) [self browsePath:[bsrc stringValue]]; }
+- (NSString *)pickFile:(NSString *)suggest save:(BOOL)save dirs:(BOOL)dirs {
+    if (save) {
+        NSSavePanel *p = [NSSavePanel savePanel];
+#ifdef LEGACY_MAC
+        if ([p runModalForDirectory:nil file:suggest] != NSOKButton) return nil;
+        return [p filename];
+#else
+        [p setNameFieldStringValue:suggest];
+        if ([p runModal] != NSModalResponseOK) return nil;
+        return [[p URL] path];
+#endif
+    }
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    [p setCanChooseDirectories:dirs]; [p setCanChooseFiles:!dirs]; [p setCanCreateDirectories:dirs];
+#ifdef LEGACY_MAC
+    if ([p runModalForDirectory:nil file:nil types:nil] != NSOKButton) return nil;
+    return [p filename];
+#else
+    if ([p runModal] != NSModalResponseOK) return nil;
+    return [[p URL] path];
+#endif
+}
+- (void)browseFile:(id)s { NSString *f = [self pickFile:nil save:NO dirs:NO]; if (f) [self browsePath:f]; }
+- (void)runJob:(int)op node:(dd_node *)n dst:(NSString *)dst {
+    [jobDst release]; jobDst = [dst copy];
+    jobOp = op; jobNode = n; jobResult = -1;
+    memset((void *)&prog, 0, sizeof prog);
+    bbusy = 1; [self browseEnable];
+    [bbar setIndeterminate:YES]; [bbar startAnimation:nil];
+    btimer = [[NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(browseTick) userInfo:nil repeats:YES] retain];
+    [NSThread detachNewThreadSelector:@selector(jobMain:) toTarget:self withObject:nil];
+}
+- (void)jobMain:(id)o {
+    NSAutoreleasePool *p = [[NSAutoreleasePool alloc] init];
+    const char *d = [jobDst fileSystemRepresentation]; int r = -1;
+    if (jobOp == 0) r = dd_extract(jobNode, d, progress_cb, NULL);
+    else if (jobOp == 1) r = dd_image(ddctx, d, progress_cb, NULL);
+    else { r = dd_carve(ddctx, d, progress_cb, NULL); if (r >= 0) r = 0; }
+    jobResult = r;
+    [self performSelectorOnMainThread:@selector(jobDone) withObject:nil waitUntilDone:NO];
+    [p release];
+}
+- (void)browseTick {
+    if (prog.total) { [bbar setIndeterminate:NO]; [bbar setDoubleValue:(double)prog.done * 100.0 / (double)prog.total]; }
+    if (prog.what[0]) [bstat setStringValue:[NSString stringWithUTF8String:prog.what]];
+}
+- (void)jobDone {
+    [btimer invalidate]; [btimer release]; btimer = nil;
+    bbusy = 0; prog.cancel = 0;
+    [bbar stopAnimation:nil]; [bbar setIndeterminate:NO]; [bbar setDoubleValue:0];
+    [bstat setStringValue:jobResult < 0 ? @"Cancelled or failed" : jobResult > 0 ? @"Finished (some sectors could not be read and were zero-filled)" : @"Finished"];
+    [self browseEnable];
+}
+- (void)browseExtract:(id)s {
+    int row = (int)[ov selectedRow];
+    dd_node *n = row >= 0 ? ((DDItem *)[ov itemAtRow:row])->n : &ddctx->root;
+    NSString *dst = [self pickFile:nil save:NO dirs:YES];
+    if (dst) [self runJob:0 node:n dst:dst];
+}
+- (void)browseImage:(id)s { NSString *dst = [self pickFile:@"disc.iso" save:YES dirs:NO]; if (dst) [self runJob:1 node:NULL dst:dst]; }
+- (void)browseCarve:(id)s { NSString *dst = [self pickFile:nil save:NO dirs:YES]; if (dst) [self runJob:2 node:NULL dst:dst]; }
+- (void)browseCancel:(id)s { prog.cancel = 1; }
+
+/* ---- updates ---- */
+- (void)startUpdateCheck:(BOOL)manual {
+    if (upd.state == UPD_CHECKING || upd.state == UPD_INSTALLING) return;
+    updManual = manual;
+    upd_check_async(&upd, on_update, self);
+    if (upd.state == UPD_NONE && manual) [self updateEvent];   /* a development build checks nothing */
+}
+- (void)checkUpdates:(id)s { updAsked = 0; [self startUpdateCheck:YES]; }
+- (void)offerUpdate {
+    if (updAsked) return;
+    if (core.busy || bbusy) { [self performSelector:@selector(offerUpdate) withObject:nil afterDelay:5.0]; return; }   /* never in the middle of a job */
+    updAsked = 1;
+    NSString *head = [NSString stringWithFormat:@"IsoPuzzle %s is out (you have v%s).", upd.tag, APP_VERSION];
+    if (upd_can_install(&upd)) {
+        if (NSRunAlertPanel(@"Update available", @"%@\n\nUpdate now? IsoPuzzle restarts when it is done.", @"Update", @"Later", nil, head) == NSAlertDefaultReturn) {
+            [self appendLog:[NSString stringWithFormat:@"Downloading IsoPuzzle %s...", upd.tag]];
+            upd_install_async(&upd, on_update, self);
+        }
+    } else if (NSRunAlertPanel(@"Update available", @"%@\n\nOpen the download page?", @"Open", @"Later", nil, head) == NSAlertDefaultReturn) {
+        upd_open_page(upd.page);
+    }
+}
+- (void)updateEvent {
+    switch (upd.state) {
+    case UPD_FOUND: [self offerUpdate]; break;
+    case UPD_NONE:
+        if (updManual) NSRunAlertPanel(@"IsoPuzzle", @"%@", @"OK", nil, nil, strstr(APP_VERSION, "dev") ? @"This is a development build; it does not check for updates." : @"You have the newest version.");
+        break;
+    case UPD_READY: [NSApp terminate:nil]; break;   /* the helper swaps the app in once we are gone, then starts it */
+    case UPD_FAILED:
+        if (NSRunAlertPanel(@"Update failed", @"Could not update IsoPuzzle: %@\n\nOpen the download page instead?", @"Open", @"Cancel", nil, [NSString stringWithUTF8String:upd.err]) == NSAlertDefaultReturn)
+            upd_open_page(upd.page);
+        break;
+    }
+}
 - (void)refreshDrives {
     char d[8][64]; int n = app_drives(d, 8);
     [src removeAllItems];
     for (int i = 0; i < n; i++) [src addItemWithObjectValue:[NSString stringWithUTF8String:d[i]]];
     if (n && ![[src stringValue] length]) [src selectItemAtIndex:0];
+    [bsrc removeAllItems];
+    for (int i = 0; i < n; i++) [bsrc addItemWithObjectValue:[NSString stringWithUTF8String:d[i]]];
+    if (n && ![[bsrc stringValue] length]) [bsrc selectItemAtIndex:0];
 }
 - (void)pollDisc {   /* a disc was put in or taken out */
     char d[64];
@@ -254,7 +477,10 @@ static void on_done(void *ctx) {
     [timer invalidate]; [timer release]; timer = nil;
     [self refresh]; [startB setEnabled:YES]; [pauseB setEnabled:NO]; [finishB setEnabled:NO];
 }
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { app_quit(&core); return NSTerminateNow; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    prog.cancel = 1; app_quit(&core);
+    return NSTerminateNow;
+}
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }
 - (void)idle { }
 @end

@@ -103,5 +103,7 @@ jobs:
       - name: Publish
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
+          # the in-app updater checks its download against this list
+          (cd out && sha256sum -- * > SHA256SUMS.txt)
           gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" \
             --title "IsoPuzzle $GITHUB_REF_NAME" --generate-notes
