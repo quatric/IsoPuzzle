@@ -68,7 +68,12 @@ The third tab covers what a disc utility like DVD Decrypter does:
 does not include libdvdcss; it uses the copy you have installed (macOS: `brew install libdvdcss`, Linux: your
 `libdvdcss2` package, Windows: `libdvdcss-2.dll` next to `IsoPuzzle.exe`) and says so in the output when there
 is none, in which case files are copied as stored. Whether you may descramble a disc depends on where you live
-and on the disc; that is yours to check. Everything else is copied exactly. Burning is untested on real
+and on the disc; that is yours to check. **Skip ARccOS sectors** (also on by default) deals with Sony ARccOS and Disney X-Project style protection, which
+puts unreadable or booby-trapped sectors inside the VOB files where no menu or title points, so a drive stalls or
+errors when something tries to read them. With it on, Rip Title and Copy Files read only the sectors the IFO's
+cell address tables use and write zeros for the rest, so every sector keeps its address and the output plays
+the same. It cannot help with a bad sector inside a cell, and it has only been tested on a hand-built disc
+image, not on a protected disc. Everything else is copied exactly. Burning is untested on real
 recorders so far.
 
 ## Updates

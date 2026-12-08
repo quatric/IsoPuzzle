@@ -141,7 +141,7 @@ static int css_load(void) {
     return 1;
 }
 static int is_vob(dd_node *n) { size_t l = strlen(n->name); return !n->isdir && l > 4 && ieq(n->name + l - 4, ".VOB"); }
-static i64 css_hook(dd_node *n, u64 off, void *buf, size_t len) {
+static i64 css_read(dd_node *n, u64 off, void *buf, size_t len) {
     u64 abs;
     if (!css.h || !is_vob(n) || off % 2048 || len < 2048 || !dd_locate(n, &abs) || abs % 2048) return -2;
     if (css.cur != n) {   /* a new file: get its title key before reading it */
@@ -157,12 +157,88 @@ static void css_begin(dt_job *j) {
     if (!css_load()) { say(j, "libdvdcss was not found: files are copied as stored, so an encrypted DVD stays encrypted. Install it (macOS: brew install libdvdcss; Linux: your libdvdcss2 package; Windows: put libdvdcss-2.dll next to IsoPuzzle.exe)."); return; }
     css.h = css.open(j->src);
     if (!css.h) { say(j, "libdvdcss cannot open %s; files are copied as stored.", j->src); return; }
-    css.cur = NULL; dd_read_hook = css_hook;
+    css.cur = NULL;
     say(j, "Descrambling VOB files with libdvdcss.");
 }
-static void css_end(void) {
+
+/* ---- protection by bad sectors (Sony ARccOS, Disney X-Project): the disc has unreadable or booby-trapped sectors
+ * inside the VOB files that no navigation data points at, so a player never plays them but a drive that is asked
+ * to read them stalls or fails. The IFO's cell address table lists the sectors that are used: with Skip on,
+ * anything outside those cells is not read, and is written as zeros so every sector keeps its address. ---- */
+struct cells { dd_node *n; int cnt; u32 (*r)[2]; };   /* cnt 0: no table, read everything; r: used ranges, in sectors of the file */
+static struct cells ccache[64]; static int ncc, skip_on; static u64 skipped;
+static void cells_free(void) { for (int i = 0; i < ncc; i++) free(ccache[i].r); ncc = 0; }
+static struct cells *cells_for(dd_node *n) {
+    char ifo[24]; int vts = 0, k = -1; size_t adt_off, len = 0; u64 set_off = 0;
+    for (int i = 0; i < ncc; i++) if (ccache[i].n == n) return &ccache[i];
+    if (ncc == 64) cells_free();
+    struct cells *c = &ccache[ncc++]; c->n = n; c->cnt = 0; c->r = NULL;
+    dd_node *dir = n->parent;
+    if (!dir) return c;
+    if (ieq(n->name, "VIDEO_TS.VOB")) { snprintf(ifo, sizeof ifo, "VIDEO_TS.IFO"); adt_off = 0xD8; }
+    else {
+        char up[64]; size_t i = 0;
+        for (; n->name[i] && i < sizeof up - 1; i++) up[i] = (char)toupper((unsigned char)n->name[i]);
+        up[i] = 0;
+        if (sscanf(up, "VTS_%d_%d.VOB", &vts, &k) != 2 || vts < 1 || k < 0) return c;
+        snprintf(ifo, sizeof ifo, "VTS_%02d_0.IFO", vts);
+        adt_off = k == 0 ? 0xD8 : 0xE0;   /* menu cells, or title cells */
+        for (int q = 1; q < k; q++) { char nm[32]; snprintf(nm, sizeof nm, "VTS_%02d_%d.VOB", vts, q); dd_node *f = child_named(dir, nm); if (f) set_off += f->size; }
+    }
+    unsigned char *b = load(child_named(dir, ifo), &len);
+    if (!b) return c;
+    if (len > adt_off + 4) {
+        size_t p = (size_t)be32(b + adt_off) * 2048;
+        if (p && in(len, p, 8)) {
+            u32 lastb = be32(b + p + 4); size_t cnt = lastb >= 7 ? (lastb + 1 - 7) / 12 : 0;
+            if (cnt && in(len, p + 8, cnt * 12)) {
+                u32 fs0 = (u32)(set_off / 2048), fs1 = fs0 + (u32)(n->size / 2048);
+                c->r = malloc(cnt * sizeof *c->r);
+                for (size_t i = 0; c->r && i < cnt; i++) {
+                    u32 a = be32(b + p + 8 + 12 * i + 4), z = be32(b + p + 8 + 12 * i + 8);
+                    if (a < fs0) a = fs0;
+                    if (z >= fs1) z = fs1 - 1;
+                    if (a <= z && z < fs1) { c->r[c->cnt][0] = a - fs0; c->r[c->cnt][1] = z - fs0; c->cnt++; }
+                }
+                if (!c->cnt) { free(c->r); c->r = NULL; }
+            }
+        }
+    }
+    free(b);
+    return c;
+}
+static int used(const struct cells *c, u64 sec) {
+    for (int i = 0; i < c->cnt; i++) if (sec >= c->r[i][0] && sec <= c->r[i][1]) return 1;
+    return 0;
+}
+static i64 vob_hook(dd_node *n, u64 off, void *buf, size_t len) {
+    if (!is_vob(n)) return -2;
+    struct cells *c = skip_on ? cells_for(n) : NULL;
+    if (!c || c->cnt <= 0 || off % 2048 || len % 2048) return css_read(n, off, buf, len);
+    size_t ns = len / 2048, i = 0; u64 s0 = off / 2048;
+    while (i < ns) {
+        int al = used(c, s0 + i); size_t j = i + 1; i64 r;
+        while (j < ns && used(c, s0 + j) == al) j++;
+        if (!al) { memset((unsigned char *)buf + i * 2048, 0, (j - i) * 2048); skipped += j - i; }
+        else {
+            r = css_read(n, off + i * 2048, (unsigned char *)buf + i * 2048, (j - i) * 2048);
+            if (r == -2) r = dd_read(n, off + i * 2048, (unsigned char *)buf + i * 2048, (j - i) * 2048);
+            if (r != (i64)((j - i) * 2048)) return r < 0 ? -1 : (i64)(i * 2048) + r;
+        }
+        i = j;
+    }
+    return (i64)len;
+}
+static void hooks_begin(dt_job *j) {
+    css.h = NULL; skip_on = j->skipbad; skipped = 0;
+    css_begin(j);
+    if (css.h || skip_on) dd_read_hook = vob_hook;
+}
+static void hooks_end(dt_job *j) {
     dd_read_hook = NULL;
     if (css.h) { css.close(css.h); css.h = NULL; }
+    cells_free();
+    if (skip_on && skipped) say(j, "Left out %llu sector(s) that no cell of the IFO uses (unused space or a bad-sector protection such as ARccOS or X-Project); they are zeros in the copy.", (unsigned long long)skipped);
 }
 /* any sector of the first VOB whose PES header carries the scrambling-control bits */
 static int vob_scrambled(dd_ctx *c) {
@@ -200,13 +276,13 @@ static int copy_nodes(dt_job *j, dd_node **nodes, int cnt, const char *dir) {
     struct pg p = { j, 0, 0 }; int bad = 0;
     for (int i = 0; i < cnt; i++) p.total += node_bytes(nodes[i]);
     dd_split_limit = j->split ? 4294967296ULL - 2048 : 0;
-    css_begin(j);
+    hooks_begin(j);
     for (int i = 0; i < cnt; i++) {
         int r = dd_extract(nodes[i], dir, pg_cb, &p);
-        if (r < 0) { dd_split_limit = 0; css_end(); return -1; }
+        if (r < 0) { dd_split_limit = 0; hooks_end(j); return -1; }
         bad += r; p.base += node_bytes(nodes[i]);
     }
-    dd_split_limit = 0; css_end();
+    dd_split_limit = 0; hooks_end(j);
     return bad;
 }
 

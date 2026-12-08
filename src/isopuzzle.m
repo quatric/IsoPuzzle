@@ -102,7 +102,7 @@ static void on_update(void *ctx) {
     /* disc tools tab */
     NSComboBox *tSrc;
     NSTextField *tImage, *tDirL, *tTitle, *tDrive, *tStat;
-    NSButton *tSplit, *tCss, *tBtn[6], *tCancel;
+    NSButton *tSplit, *tCss, *tSkip, *tBtn[6], *tCancel;
     NSProgressIndicator *tBar;
     NSTextView *tOut;
     NSString *tDir;
@@ -407,7 +407,8 @@ static void on_done(void *ctx) {
     for (int i = 0; i < 6; i++) tBtn[i] = [self button:names[i] x:xs[i] y:ys[i] w:ws[i] action:@selector(toolsGo:)];
     for (int i = 0; i < 6; i++) [tBtn[i] setTag:i + 1];   /* DT_INFO.. in the same order */
     tCancel = [self button:@"Cancel" x:98 y:152 w:62 action:@selector(toolsCancel:)]; [tCancel setEnabled:NO];
-    tCss = [self check:@"Decrypt with libdvdcss" x:176 y:154]; [tCss setFrame:NSMakeRect(176, 154, 200, 18)]; [tCss setState:NSOnState];
+    tCss = [self check:@"Decrypt (libdvdcss)" x:170 y:154]; [tCss setFrame:NSMakeRect(170, 154, 140, 18)]; [tCss setState:NSOnState];
+    tSkip = [self check:@"Skip ARccOS sectors" x:312 y:154]; [tSkip setFrame:NSMakeRect(312, 154, 160, 18)]; [tSkip setState:NSOnState];
     tBar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 184, 460, 10)] autorelease];
     [tBar setIndeterminate:NO]; [tBar setMinValue:0]; [tBar setMaxValue:100]; [tr addSubview:tBar];
     tStat = [self label:@"" x:10 y:196 w:460];
@@ -445,7 +446,7 @@ static void on_done(void *ctx) {
     snprintf(tjob.image, sizeof tjob.image, "%s", [[tImage stringValue] UTF8String]);
     snprintf(tjob.dir, sizeof tjob.dir, "%s", [tDir UTF8String]);
     snprintf(tjob.drive, sizeof tjob.drive, "%s", [[tDrive stringValue] UTF8String]);
-    tjob.title = [tTitle intValue]; tjob.split = [tSplit state] == NSOnState; tjob.decrypt = [tCss state] == NSOnState;
+    tjob.title = [tTitle intValue]; tjob.split = [tSplit state] == NSOnState; tjob.decrypt = [tCss state] == NSOnState; tjob.skipbad = [tSkip state] == NSOnState;
     if (op == DT_BURN) {
         if (NSRunAlertPanel(@"Burn image?", @"Write %@ to the disc in %@? A recordable disc cannot be erased afterwards.", @"Burn", @"Cancel", nil,
                             [[tImage stringValue] lastPathComponent], [[tDrive stringValue] length] ? [tDrive stringValue] : @"the drive you choose") != NSAlertDefaultReturn) return;

@@ -13,6 +13,7 @@ typedef struct dt_job {
     char drive[64];         /* burn: the recorder (/dev/sr0, E:, or empty for the system's default) */
     int title;              /* rip: the DVD-Video title number from the title list */
     int decrypt;            /* copies: read CSS-scrambled VOB files through libdvdcss, when it is installed */
+    int skipbad;            /* copies: read only the sectors the IFO cells use (gets past ARccOS / X-Project bad sectors) */
     int split;              /* copies: split files over 4 GB - 2 KB into name.001, name.002, ... */
     void (*log)(void *ctx, const char *line);
     void *ctx;
