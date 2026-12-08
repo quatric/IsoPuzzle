@@ -1,5 +1,6 @@
 /* Sources, containers (CUE/MDS/NRG/CCD/plain/device), the node tree, extract, image and carve. */
 #include "dd.h"
+#include "mds.h"
 #include <ctype.h>
 #ifndef _WIN32
 #include <strings.h>
@@ -467,6 +468,8 @@ static int load_mds(dd_ctx *c, const char *path, dd_node *under, char *err, size
     strcpy(strrchr(mdf, '.'), ".mdf");
     dd_src *f = file_open(c, mdf);
     if (!f) { char *e = strrchr(mdf, '.'); strcpy(e, ".MDF"); f = file_open(c, mdf); }
+    if (!f) { char *e = strrchr(mdf, '.'); strcpy(e, ".iso"); f = file_open(c, mdf); }   /* DVD Decrypter style: the data file is an .iso */
+    if (!f) { char *e = strrchr(mdf, '.'); strcpy(e, ".ISO"); f = file_open(c, mdf); }
     if (!f) { free(h); snprintf(err, es, "missing .mdf data file next to %s", path); return -1; }
     struct trk t[99]; int n = 0;
     u32 nsess = le16(h + 0x14), so = le32(h + 0x50);
@@ -682,6 +685,7 @@ int dd_image(dd_ctx *c, const char *out, dd_progress cb, void *ud) {
         if (cb && cb(ud, pos, s->size, "image")) { fclose(o); return -1; }
     }
     fclose(o);
+    if (!bad) { size_t l = strlen(out); if (l > 4 && !strcmp(out + l - 4, ".iso")) mds_write(out, (unsigned long)(pos / 2048)); }
     return (int)bad;
 }
 

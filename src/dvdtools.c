@@ -1,5 +1,6 @@
 /* Disc Tools engine; see dvdtools.h. */
 #include "dvdtools.h"
+#include "mds.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,16 @@ static int ieq(const char *a, const char *b) {
 static int prefix_ieq(const char *s, const char *p) {
     for (; *p; s++, p++) if (tolower((unsigned char)*s) != tolower((unsigned char)*p)) return 0;
     return 1;
+}
+static char *strtok_r_(char *s, char **save) {   /* strtok_r is not in the Win98-era C runtime */
+    char *e; if (s) *save = s;
+    s = *save; if (!s) return NULL;
+    while (*s == ' ') s++;
+    if (!*s) { *save = NULL; return NULL; }
+    for (e = s; *e && *e != ' '; e++) ;
+    if (*e) *e++ = 0;
+    *save = *e ? e : NULL;
+    return s;
 }
 static dd_node *child_named(dd_node *dir, const char *name) {
     dd_expand(dir);
@@ -218,7 +229,64 @@ static int used(const struct cells *c, u64 sec) {
     int k = cell_of(c, sec);
     return k >= 0 && (!c->dead || sec < c->dead[k]);
 }
-static i64 vob_hook(dd_node *n, u64 off, void *buf, size_t len) {
+/* ---- IFO stream processing (DVD Decrypter's settings): region code and user-operation prohibitions ---- */
+static int opt_rce, opt_uop;
+static void zap_pgc(unsigned char *b, size_t n, size_t pgc) { if (in(n, pgc, 12)) memset(b + pgc + 8, 0, 4); }   /* PGC offset 8: prohibited user ops */
+static void zap_pgcit(unsigned char *b, size_t n, size_t t) {   /* a table of PGCs: u16 count, 8-byte entries, offsets relative to the table */
+    if (!t || !in(n, t, 8)) return;
+    int cnt = be16(b + t);
+    for (int i = 0; i < cnt; i++) {
+        size_t e = t + 8 + 8 * (size_t)i;
+        if (!in(n, e, 8)) break;
+        zap_pgc(b, n, t + be32(b + e + 4));
+    }
+}
+static void zap_ut(unsigned char *b, size_t n, size_t t) {   /* menu PGCI_UT: language units, each a PGCIT */
+    if (!t || !in(n, t, 8)) return;
+    int cnt = be16(b + t);
+    for (int i = 0; i < cnt; i++) {
+        size_t e = t + 8 + 8 * (size_t)i;
+        if (!in(n, e, 8)) break;
+        zap_pgcit(b, n, t + be32(b + e + 4));
+    }
+}
+static void ifo_patch(unsigned char *b, size_t n) {
+    if (n >= 0xD0 && !memcmp(b, "DVDVIDEO-VMG", 12)) {
+        if (opt_rce) b[0x23] = 0;   /* VMG category, byte 1: prohibited regions */
+        if (opt_uop) {
+            size_t fp = be32(b + 0x84), tt = (size_t)be32(b + 0xC4) * 2048;
+            if (fp) zap_pgc(b, n, fp);
+            zap_ut(b, n, (size_t)be32(b + 0xC8) * 2048);
+            if (tt && in(n, tt, 8)) { int cnt = be16(b + tt); for (int i = 0; i < cnt && in(n, tt + 8 + 12 * (size_t)i, 12); i++) b[tt + 8 + 12 * (size_t)i] &= (unsigned char)~3; }   /* title type: UOP 0 and 1 */
+        }
+    } else if (n >= 0xD4 && !memcmp(b, "DVDVIDEO-VTS", 12) && opt_uop) {
+        zap_ut(b, n, (size_t)be32(b + 0xD0) * 2048);
+        zap_pgcit(b, n, (size_t)be32(b + 0xCC) * 2048);
+    }
+}
+/* navigation packs: a pack header, then the PCI packet (private stream 2, substream 0) whose vobu_uop_ctl is at sector offset 0x35 */
+static void nav_strip(unsigned char *p, size_t bytes) {
+    for (size_t o = 0; o + 2048 <= bytes; o += 2048) {
+        unsigned char *s = p + o;
+        if (s[0] == 0 && s[1] == 0 && s[2] == 1 && s[3] == 0xBA && s[0x26] == 0 && s[0x27] == 0 && s[0x28] == 1 && s[0x29] == 0xBF && s[0x2C] == 0)
+            memset(s + 0x35, 0, 4);
+    }
+}
+static int is_ifo(dd_node *n) { size_t l = strlen(n->name); return !n->isdir && l > 4 && (ieq(n->name + l - 4, ".IFO") || ieq(n->name + l - 4, ".BUP")); }
+static struct { dd_node *n; unsigned char *b; size_t len; } ifoc;
+static i64 ifo_serve(dd_node *n, u64 off, void *buf, size_t len) {
+    if (ifoc.n != n) {
+        free(ifoc.b); ifoc.b = NULL; ifoc.n = n; ifoc.len = 0;
+        ifoc.b = load(n, &ifoc.len);
+        if (ifoc.b) ifo_patch(ifoc.b, ifoc.len);
+    }
+    if (!ifoc.b) return -2;
+    if (off >= ifoc.len) return 0;
+    size_t m = ifoc.len - (size_t)off < len ? ifoc.len - (size_t)off : len;
+    memcpy(buf, ifoc.b + off, m);
+    return (i64)m;
+}
+static i64 vob_read(dd_node *n, u64 off, void *buf, size_t len) {
     if (!is_vob(n)) return -2;
     struct cells *c = skip_on ? cells_for(n) : NULL;
     if (!c || c->cnt <= 0 || off % 2048 || len % 2048) return css_read(n, off, buf, len);
@@ -243,13 +311,25 @@ static i64 vob_hook(dd_node *n, u64 off, void *buf, size_t len) {
     }
     return (i64)len;
 }
+static i64 vob_hook(dd_node *n, u64 off, void *buf, size_t len) {
+    if ((opt_rce || opt_uop) && is_ifo(n)) return ifo_serve(n, off, buf, len);
+    i64 r = vob_read(n, off, buf, len);
+    if (r == -2 && opt_uop && is_vob(n)) r = dd_read(n, off, buf, len);
+    if (r > 0 && opt_uop && is_vob(n)) nav_strip(buf, (size_t)r);
+    return r;
+}
 static void hooks_begin(dt_job *j) {
     css.h = NULL; skip_on = j->skipbad; skipped = 0; dead_cells = 0;
+    opt_rce = (j->op == DT_RIP || j->op == DT_COPY) ? j->rce : 0; opt_uop = (j->op == DT_RIP || j->op == DT_COPY) ? j->uop : 0;
+    free(ifoc.b); ifoc.b = NULL; ifoc.n = NULL;
     css_begin(j);
-    if (css.h || skip_on) dd_read_hook = vob_hook;
+    if (opt_rce) say(j, "Removing the region code from VIDEO_TS.IFO.");
+    if (opt_uop) say(j, "Removing user-operation prohibitions (program chains, titles, navigation packs).");
+    if (css.h || skip_on || opt_rce || opt_uop) dd_read_hook = vob_hook;
 }
 static void hooks_end(dt_job *j) {
-    dd_read_hook = NULL;
+    dd_read_hook = NULL; opt_rce = opt_uop = 0;
+    free(ifoc.b); ifoc.b = NULL; ifoc.n = NULL;
     if (css.h) { css.close(css.h); css.h = NULL; }
     cells_free();
     if (skip_on && dead_cells) say(j, "Gave up on the rest of %d cell(s) after repeated read errors (a cell full of bad sectors, as X-Project discs have): zeros in the copy.", dead_cells);
@@ -447,6 +527,126 @@ static void do_verify(dt_job *j) {
     dd_close(c);
 }
 
+/* ---- settings: DVD Decrypter's options as a space separated line (defaults: mds retries=3 copies=1) ---- */
+static void parse_opts(dt_job *j) {
+    char t[256], *p, *save = NULL;
+    j->mds = 1; j->retries = 3; j->verify = 0; j->rce = j->uop = 0; j->copies = 1; j->simulate = 0; j->speed = 0; j->eject = j->beep = 0;
+    snprintf(t, sizeof t, "%s", j->opts);
+    for (p = t; *p; p++) if (*p == ',' || *p == ';' || *p == '\t') *p = ' ';
+    for (p = strtok_r_(t, &save); p; p = strtok_r_(NULL, &save)) {
+        if (ieq(p, "mds")) j->mds = 1; else if (ieq(p, "nomds")) j->mds = 0;
+        else if (prefix_ieq(p, "retries=")) { j->retries = atoi(p + 8); if (j->retries < 0) j->retries = 0; if (j->retries > 20) j->retries = 20; }
+        else if (ieq(p, "verify")) j->verify = 1;
+        else if (ieq(p, "rce")) j->rce = 1;
+        else if (ieq(p, "uop")) j->uop = 1;
+        else if (prefix_ieq(p, "copies=")) { j->copies = atoi(p + 7); if (j->copies < 1) j->copies = 1; if (j->copies > 99) j->copies = 99; }
+        else if (ieq(p, "simulate")) j->simulate = 1;
+        else if (prefix_ieq(p, "speed=")) { j->speed = atoi(p + 6); if (j->speed < 0) j->speed = 0; if (j->speed > 100) j->speed = 100; }
+        else if (ieq(p, "eject")) j->eject = 1;
+        else if (ieq(p, "beep")) j->beep = 1;
+        else say(j, "Unknown option \"%s\" ignored (mds nomds retries=N verify rce uop copies=N simulate speed=N eject beep).", p);
+    }
+}
+
+/* ---- Read: the whole disc to an .iso (and its .mds), sector by sector ---- */
+static unsigned crc32_update(unsigned crc, const unsigned char *p, size_t n);
+struct ext { u64 start, end; dd_node *n; };
+static int ext_cmp(const void *a, const void *b) { u64 x = ((const struct ext *)a)->start, y = ((const struct ext *)b)->start; return x < y ? -1 : x > y; }
+static int collect_vobs(dd_ctx *c, struct ext *e, int max) {
+    dd_node *dir = video_ts(c); int k = 0; u64 abs;
+    if (!dir) return 0;
+    dd_expand(dir);
+    for (dd_node *f = dir->child; f && k < max; f = f->next)
+        if (is_vob(f) && f->size >= 2048 && dd_locate(f, &abs) && abs % 2048 == 0) { e[k].start = abs; e[k].end = abs + (f->size & ~2047ULL); e[k].n = f; k++; }
+    qsort(e, (size_t)k, sizeof *e, ext_cmp);
+    return k;
+}
+static void part_name(char *out, size_t cap, const char *base, int part, int split) {
+    if (split) snprintf(out, cap, "%s.%03d", base, part + 1); else snprintf(out, cap, "%s", base);
+}
+static void do_read(dt_job *j) {
+    dd_ctx *c = open_src(j); struct ext ex[256]; int nex, ei = 0, part = 0;
+    char out[1100], pn[1200]; FILE *o = NULL; enum { N = 64 }; static unsigned char buf[N * 2048];
+    u64 pos, size, bad = 0, written_part = 0, limit = j->split ? 4294967296ULL - 2048 : 0; unsigned crc = 0;
+    if (!c) { j->result = -1; return; }
+    if (!c->top || !c->top->size) { say(j, "The size of this source is unknown, so it cannot be read to an image."); j->result = -1; dd_close(c); return; }
+    size = c->top->size & ~2047ULL;
+    if (j->image[0]) snprintf(out, sizeof out, "%s", j->image);
+    else {
+        dd_node *vol = first_volume(c); char lab[128]; size_t k = 0;
+        for (const char *s = vol ? vol->name : "disc"; *s && k < sizeof lab - 5; s++) lab[k++] = (isalnum((unsigned char)*s) || *s == '-' || *s == '_') ? *s : '_';
+        lab[k] = 0; if (!k) strcpy(lab, "disc");
+        if (!j->dir[0]) { say(j, "Choose an output folder or an image file name."); j->result = -1; dd_close(c); return; }
+        snprintf(out, sizeof out, "%s/%s.iso", j->dir, lab);
+    }
+    hooks_begin(j);
+    nex = (css.h || skip_on) ? collect_vobs(c, ex, 256) : 0;
+    say(j, "Reading %llu sectors to %s%s", (unsigned long long)(size / 2048), out, j->split ? " (split into parts)" : "");
+    part_name(pn, sizeof pn, out, 0, j->split);
+    o = fopen(pn, "wb");
+    if (!o) { say(j, "Cannot create %s", pn); j->result = -1; hooks_end(j); dd_close(c); return; }
+    j->total = size; snprintf(j->what, sizeof j->what, "Reading");
+    for (pos = 0; pos < size && !j->cancel; ) {
+        u64 want = size - pos < sizeof buf ? size - pos : sizeof buf; dd_node *vn = NULL; u64 vabs = 0;
+        while (ei < nex && ex[ei].end <= pos) ei++;
+        if (ei < nex) {
+            if (pos >= ex[ei].start) { vn = ex[ei].n; vabs = ex[ei].start; if (ex[ei].end - pos < want) want = ex[ei].end - pos; }
+            else if (ex[ei].start - pos < want) want = ex[ei].start - pos;
+        }
+        if (limit && limit - written_part < want) want = limit - written_part;
+        want &= ~2047ULL; if (!want) want = 2048;
+        int ok;
+        if (vn) { i64 g = vob_hook(vn, pos - vabs, buf, (size_t)want); if (g == -2) g = dd_read(vn, pos - vabs, buf, (size_t)want); ok = g == (i64)want; }
+        else ok = dd_pread(c->top, pos, buf, (size_t)want);
+        if (!ok) {   /* one sector at a time, with retries; what stays unreadable becomes zeros */
+            for (u64 p = 0; p < want; p += 2048) {
+                int got = 0;
+                for (int t = 0; t <= j->retries && !got && !j->cancel; t++) {
+                    if (vn) { i64 g = vob_hook(vn, pos + p - vabs, buf + p, 2048); if (g == -2) g = dd_read(vn, pos + p - vabs, buf + p, 2048); got = g == 2048; }
+                    else got = dd_pread(c->top, pos + p, buf + p, 2048);
+                }
+                if (!got) { memset(buf + p, 0, 2048); bad++; }
+            }
+        }
+        crc = crc32_update(crc, buf, (size_t)want);
+        if (fwrite(buf, 1, (size_t)want, o) != (size_t)want) { say(j, "Write error: the disk is full or read-only."); j->result = -1; break; }
+        pos += want; written_part += want; j->done = pos;
+        if (limit && written_part >= limit && pos < size) {
+            fclose(o); part++; written_part = 0; part_name(pn, sizeof pn, out, part, 1);
+            if (!(o = fopen(pn, "wb"))) { say(j, "Cannot create %s", pn); j->result = -1; break; }
+        }
+    }
+    if (o) fclose(o);
+    hooks_end(j);
+    if (j->result < 0) { dd_close(c); return; }
+    if (j->cancel) { say(j, "Cancelled."); j->result = -1; dd_close(c); return; }
+    say(j, "Read %llu sectors: %llu unreadable (zero-filled).", (unsigned long long)(size / 2048), (unsigned long long)bad);
+    say(j, "CRC-32 of the image: %08X", crc);
+    if (j->mds) {
+        if (j->split) say(j, "No .mds written: it describes a single image file.");
+        else if (mds_write(out, (unsigned long)(size / 2048)) == 0) say(j, "Wrote the Alcohol 120%% descriptor (.mds) next to the image.");
+        else say(j, "Could not write the .mds file.");
+    }
+    if (j->verify) {
+        if (j->split) say(j, "Verify after read is skipped for split images.");
+        else {
+            FILE *f = fopen(out, "rb"); unsigned c2 = 0; size_t g;
+            snprintf(j->what, sizeof j->what, "Verifying the image"); j->done = 0;
+            if (!f) { say(j, "Cannot reopen %s to verify it.", out); bad++; }
+            else {
+                while (!j->cancel && (g = fread(buf, 1, sizeof buf, f)) > 0) { c2 = crc32_update(c2, buf, g); j->done += g; }
+                fclose(f);
+                if (j->cancel) say(j, "Verify cancelled.");
+                else if (c2 == crc) say(j, "Verify passed: the file on disk matches what was read.");
+                else { say(j, "Verify FAILED: the file on disk differs from what was read (CRC %08X).", c2); bad++; }
+            }
+        }
+    }
+    j->result = bad ? 1 : 0;
+    say(j, bad ? "Done, with problems (see above)." : "Done.");
+    dd_close(c);
+}
+
 /* ---- burning: the system's own tools do the writing ---- */
 static int run_logged(dt_job *j, const char *cmd) {
 #ifdef _WIN32
@@ -474,17 +674,22 @@ static int safe_arg(const char *s) {
     for (; *s; s++) if (*s == '"' || *s == '\'' || *s == '`' || *s == '$' || *s == '\\' || *s == '\n' || *s == '&' || *s == '|' || *s == ';' || *s == '<' || *s == '>' || *s == '%') return 0;
     return 1;
 }
-static void do_burn(dt_job *j) {
+static void burn_once(dt_job *j) {
     char cmd[2400]; FILE *f;
     if (!j->image[0] || !(f = fopen(j->image, "rb"))) { say(j, "Choose an image file to burn."); j->result = -1; return; }
     fclose(f);
     if (!safe_arg(j->image) || !safe_arg(j->drive)) { say(j, "The image or drive name has a character that cannot be passed to the burning tool."); j->result = -1; return; }
     snprintf(j->what, sizeof j->what, "Burning (do not eject the disc)");
-    say(j, "Burning %s%s%s ...", j->image, j->drive[0] ? " to " : "", j->drive);
+    say(j, "Burning %s%s%s%s ...", j->image, j->drive[0] ? " to " : "", j->drive, j->simulate ? " (simulation, nothing is written)" : "");
 #if defined(__APPLE__)
-    if (j->drive[0]) snprintf(cmd, sizeof cmd, "hdiutil burn -noverifyburn -device '%s' '%s'", j->drive, j->image);
-    else snprintf(cmd, sizeof cmd, "hdiutil burn -noverifyburn '%s'", j->image);
+    {
+        char x[160]; snprintf(x, sizeof x, "%s%s%s", j->simulate ? "-testburn " : "", j->verify ? "-verifyburn " : "-noverifyburn ", "");
+        if (j->speed) { char s[32]; snprintf(s, sizeof s, "-speed %d ", j->speed); strcat(x, s); }
+        if (j->drive[0]) snprintf(cmd, sizeof cmd, "hdiutil burn %s-device '%s' '%s'", x, j->drive, j->image);
+        else snprintf(cmd, sizeof cmd, "hdiutil burn %s'%s'", x, j->image);
+    }
 #elif defined(_WIN32)
+    if (j->simulate || j->speed || j->verify) say(j, "Windows Disc Image Burner has no simulate, speed or verify setting; they are ignored (use Verify afterwards).");
     if (j->drive[0]) snprintf(cmd, sizeof cmd, "isoburn.exe /Q %s \"%s\"", j->drive, j->image);
     else {   /* no recorder named: the system's burn dialog lets the user pick one */
         STARTUPINFOA si; PROCESS_INFORMATION pi; char full[1300];
@@ -495,19 +700,49 @@ static void do_burn(dt_job *j) {
         return;
     }
 #else
-    const char *d = j->drive[0] ? j->drive : "/dev/sr0";
+    const char *d = j->drive[0] ? j->drive : "/dev/sr0"; char sp[40] = "", sg[40] = "";
+    if (j->speed) { snprintf(sp, sizeof sp, " speed=%d", j->speed); snprintf(sg, sizeof sg, " -speed=%d", j->speed); }
+    if (j->verify) say(j, "The Linux burning tools cannot verify by themselves: use Verify with this image afterwards.");
     snprintf(cmd, sizeof cmd,
-             "if command -v xorriso >/dev/null 2>&1; then xorriso -as cdrecord -v dev='%s' '%s'; "
-             "elif command -v wodim >/dev/null 2>&1; then wodim -v dev='%s' '%s'; "
-             "elif command -v growisofs >/dev/null 2>&1; then growisofs -dvd-compat -Z '%s'='%s'; "
-             "else echo 'No burning tool found: install xorriso (or wodim or growisofs).'; exit 127; fi", d, j->image, d, j->image, d, j->image);
+             "if command -v xorriso >/dev/null 2>&1; then xorriso -as cdrecord -v%s dev='%s'%s '%s'; "
+             "elif command -v wodim >/dev/null 2>&1; then wodim -v%s dev='%s'%s '%s'; "
+             "elif command -v growisofs >/dev/null 2>&1; then %s-dvd-compat%s -Z '%s'='%s'; "
+             "else echo 'No burning tool found: install xorriso (or wodim or growisofs).'; exit 127; fi",
+             j->simulate ? " -dummy" : "", d, sp, j->image, j->simulate ? " -dummy" : "", d, sp, j->image,
+             j->simulate ? "echo 'growisofs cannot simulate; install xorriso or wodim.'; exit 2; true || " : "", sg, d, j->image);
 #endif
     int r = run_logged(j, cmd);
     j->result = r == 0 ? 0 : -1;
     say(j, r == 0 ? "Burn finished." : "The burning tool reported an error (see above).");
 }
 
+static void do_burn(dt_job *j) {
+    int total = j->copies > 0 ? j->copies : 1, worst = 0;
+    for (int i = 1; i <= total && !j->cancel; i++) {
+        if (total > 1) say(j, "Disc %d of %d", i, total);
+        burn_once(j);
+        if (j->result < 0) { worst = j->result; break; }
+        if (i < total) {
+#ifdef __APPLE__
+            run_logged(j, "drutil eject");
+#elif !defined(_WIN32)
+            run_logged(j, "eject");
+#endif
+            say(j, "Insert a blank disc: the next copy starts in 60 seconds (Cancel stops here).");
+            for (int s = 0; s < 60 && !j->cancel; s++) {
+#ifdef _WIN32
+                Sleep(1000);
+#else
+                sleep(1);
+#endif
+            }
+        }
+    }
+    j->result = worst;
+}
+
 int dt_run(dt_job *j) {
+    parse_opts(j);
     j->result = 0; j->done = 0; j->total = 0; j->what[0] = 0;
     switch (j->op) {
     case DT_INFO: do_info(j); break;
@@ -516,6 +751,7 @@ int dt_run(dt_job *j) {
     case DT_RIP: do_rip(j); break;
     case DT_COPY: do_copy(j); break;
     case DT_BURN: do_burn(j); break;
+    case DT_READ: do_read(j); break;
     default: j->result = -1;
     }
     return j->result;

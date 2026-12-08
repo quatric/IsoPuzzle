@@ -63,6 +63,29 @@ The third tab covers what a disc utility like DVD Decrypter does:
 - **Burn Image**: writes the chosen image with the system's own burner: `hdiutil` on macOS, `xorriso`, `wodim` or
   `growisofs` on Linux, Windows Disc Image Burner (`isoburn.exe`, Windows 7 and later) on Windows.
 
+**Read to ISO** reads the whole disc to an `.iso` and, by default, an Alcohol 120% `.mds` descriptor beside it, the pair
+DVD Decrypter makes (a complete Rescue image and the Browse tab's Save Image write the `.mds` too; Browse opens an `.mds`
+whose data file is an `.iso`). The Image field names the output; empty, it is `<folder>/<disc label>.iso`. It reads
+through libdvdcss and the ARccOS skip below, so the image holds descrambled VOB files.
+
+The **Options** line holds the rest of DVD Decrypter's settings, space separated:
+
+| Option | Does |
+| --- | --- |
+| `mds` / `nomds` | write the `.mds` beside a Read image (default `mds`) |
+| `retries=N` | tries per unreadable sector before it becomes zeros (default 3) |
+| `verify` | Read: read the image back and compare its CRC with what was read; Burn: ask `hdiutil` to verify |
+| `rce` | Rip Title / Copy Files: clear the region code in `VIDEO_TS.IFO` |
+| `uop` | Rip Title / Copy Files: remove user-operation prohibitions (program chains, title entries, navigation packs), so menus and chapters cannot be locked out |
+| `copies=N` | Burn: N discs, with a 60 second wait to swap discs between them |
+| `simulate` | Burn: test only (`hdiutil -testburn`, `xorriso`/`wodim -dummy`) |
+| `speed=N` | Burn: write speed (macOS and Linux tools; Windows Disc Image Burner has none) |
+| `eject`, `beep` | eject the disc or beep when a job ends well |
+
+Split (the checkbox) also splits a Read image into `.001`, `.002`, ... parts, without an `.mds` or verify. Not done from
+DVD Decrypter: read speed control, dual-layer layer-break handling and DL burning, Macrovision (APS) removal, audio and
+subtitle stream demuxing and chapter or cell ranges.
+
 **Decrypt with libdvdcss** (on by default) makes Rip Title and Copy Files read scrambled VOB files through
 [libdvdcss](https://www.videolan.org/developers/libdvdcss.html), so the copies play without the disc. IsoPuzzle
 does not include libdvdcss; it uses the copy you have installed (macOS: `brew install libdvdcss`, Linux: your

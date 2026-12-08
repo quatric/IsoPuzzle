@@ -285,21 +285,21 @@ static void bclick(XButtonEvent *e) {
 }
 
 /* ---- the Disc Tools tab: disc info, verify, DVD-Video titles, title / file copy, burn an image ---- */
-enum { T_SRC, T_IMG, T_DIR, T_TITLE, T_DRIVE, NT };
+enum { T_SRC, T_IMG, T_DIR, T_TITLE, T_DRIVE, T_OPTS, NT };
 static struct { int x, y, w, h; char t[1024]; } tfld[NT] = {
-    { 64, 8, 406, 24, "" }, { 64, 36, 406, 24, "" }, { 64, 64, 406, 24, "" }, { 44, 92, 40, 24, "1" }, { 180, 92, 110, 24, "" },
+    { 64, 8, 406, 24, "" }, { 64, 36, 406, 24, "" }, { 64, 64, 406, 24, "" }, { 44, 92, 40, 24, "1" }, { 180, 92, 110, 24, "" }, { 64, 180, 296, 24, "mds retries=3 verify" },
 };
-static const btn_t tbtn[7] = {
+static const btn_t tbtn[8] = {
     { 10, 124, 78, 24, "Disc Info", DT_INFO }, { 92, 124, 64, 24, "Verify", DT_VERIFY }, { 160, 124, 84, 24, "List Titles", DT_TITLES },
     { 248, 124, 70, 24, "Rip Title", DT_RIP }, { 322, 124, 80, 24, "Copy Files", DT_COPY }, { 10, 152, 84, 24, "Burn Image", DT_BURN },
-    { 98, 152, 62, 24, "Cancel", 99 },
+    { 98, 152, 62, 24, "Cancel", 99 }, { 366, 180, 100, 24, "Read to ISO", DT_READ },
 };
 static int tfocus = -1, tsplit, tcss = 1, tskip = 1, tscroll, tarm;
 static dt_job tjob;
 static volatile int tbusy, tdone;
 static char tstatus[200];
 #define TLW 64
-#define TNL 12
+#define TNL 10
 static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;
 static char tlines[500][TLW + 1]; static int ntl;
 static void tools_log(void *c, const char *m) {
@@ -321,7 +321,7 @@ static void tools_go(int op) {
     memset(&tjob, 0, sizeof tjob);
     tjob.op = op; tjob.log = tools_log;
     snprintf(tjob.src, sizeof tjob.src, "%s", tfld[T_SRC].t); snprintf(tjob.image, sizeof tjob.image, "%s", tfld[T_IMG].t);
-    snprintf(tjob.dir, sizeof tjob.dir, "%s", tfld[T_DIR].t); snprintf(tjob.drive, sizeof tjob.drive, "%s", tfld[T_DRIVE].t);
+    snprintf(tjob.dir, sizeof tjob.dir, "%s", tfld[T_DIR].t); snprintf(tjob.drive, sizeof tjob.drive, "%s", tfld[T_DRIVE].t); snprintf(tjob.opts, sizeof tjob.opts, "%s", tfld[T_OPTS].t);
     tjob.title = atoi(tfld[T_TITLE].t); tjob.split = tsplit; tjob.decrypt = tcss; tjob.skipbad = tskip;
     tdone = 0; tbusy = 1; tscroll = 0;
     if (pthread_create(&t, NULL, tworker, NULL)) { tbusy = 0; tools_log(NULL, "Cannot start the worker thread"); return; }
@@ -330,7 +330,7 @@ static void tools_go(int op) {
 static void draw_tools(void) {
     char t[300]; int cw = fs->max_bounds.width, asc = fs->ascent;
     XSetForeground(dpy, gc, grey); XFillRectangle(dpy, win, gc, 0, 0, 480, 400);
-    text(10, 25, "Source"); text(10, 53, "Image"); text(10, 81, "Folder"); text(10, 109, "Title"); text(96, 109, "Burn drive");
+    text(10, 25, "Source"); text(10, 53, "Image"); text(10, 81, "Folder"); text(10, 109, "Title"); text(96, 109, "Burn drive"); text(10, 197, "Options");
     for (int i = 0; i < NT; i++) {
         box(tfld[i].x, tfld[i].y, tfld[i].w, tfld[i].h, white);
         int cap = (tfld[i].w - 8) / cw, len = (int)strlen(tfld[i].t);
@@ -346,20 +346,20 @@ static void draw_tools(void) {
     box(336, 157, 14, 14, white);
     if (tskip) { XDrawLine(dpy, win, gc, 338, 159, 347, 168); XDrawLine(dpy, win, gc, 347, 159, 338, 168); }
     text(356, 168, "Skip ARccOS");
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         int off = tbtn[i].id == 99 ? !tbusy : tbusy;
         box(tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h, off ? 0xB0B0B0 : light);
         text(tbtn[i].x + (tbtn[i].w - (int)strlen(tbtn[i].t) * cw) / 2, tbtn[i].y + tbtn[i].h / 2 + asc / 2, tbtn[i].t);
     }
-    box(10, 184, 460, 10, white);
-    if (tbusy && tjob.total) { XSetForeground(dpy, gc, 0x2060D0); XFillRectangle(dpy, win, gc, 11, 185, (int)(458 * tjob.done / tjob.total), 8); }
+    box(10, 212, 460, 10, white);
+    if (tbusy && tjob.total) { XSetForeground(dpy, gc, 0x2060D0); XFillRectangle(dpy, win, gc, 11, 213, (int)(458 * tjob.done / tjob.total), 8); }
     snprintf(t, sizeof t, "%.64s", tbusy && tjob.what[0] ? tjob.what : tstatus);
-    text(10, 208, t);
-    box(10, 214, 460, 176, white);
+    text(10, 236, t);
+    box(10, 242, 460, 148, white);
     pthread_mutex_lock(&tmu);
     for (int i = 0; i < TNL; i++) {
         int n = ntl - TNL - tscroll + i;
-        if (n >= 0 && n < ntl && ntl - n <= 500) text(14, 229 + i * 14, tlines[n % 500]);
+        if (n >= 0 && n < ntl && ntl - n <= 500) text(14, 257 + i * 14, tlines[n % 500]);
     }
     pthread_mutex_unlock(&tmu);
 }
@@ -382,7 +382,7 @@ static void tclick(XButtonEvent *e) {
     if (inside(x, y, 300, 96, 14, 14)) tsplit = !tsplit;
     if (inside(x, y, 170, 157, 14, 14)) tcss = !tcss;
     if (inside(x, y, 336, 157, 14, 14)) tskip = !tskip;
-    for (int i = 0; i < 7; i++) if (inside(x, y, tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h)) {
+    for (int i = 0; i < 8; i++) if (inside(x, y, tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h)) {
         if (tbtn[i].id == 99) tjob.cancel = 1;
         else if (!tbusy) { tarm = was; tools_go(tbtn[i].id); }
         return;
@@ -529,7 +529,11 @@ int main(int argc, char **argv) {
             bbusy = 0; bdone = 0;
             snprintf(bstatus, sizeof bstatus, "%s", bresult < 0 ? "Cancelled or failed" : bresult > 0 ? "Finished (some sectors could not be read and were zero-filled)" : "Finished");
         }
-        if (tbusy && tdone) { tbusy = 0; tdone = 0; }
+        if (tbusy && tdone) {
+            tbusy = 0; tdone = 0;
+            if (tjob.result >= 0 && tjob.beep) XBell(dpy, 0);
+            if (tjob.result >= 0 && tjob.eject && tjob.op != DT_INFO && tjob.op != DT_TITLES) app_tray(tjob.src, 1);
+        }
         if (upd.state == UPD_READY) quit = 1;   /* the helper swaps the new copy in once this process has gone */
         draw();
         usleep(core.busy ? 100000 : 50000);

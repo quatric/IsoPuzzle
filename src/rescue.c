@@ -1,4 +1,5 @@
 #include "rescue.h"
+#include "mds.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -310,6 +311,7 @@ void rescue_flush(rescue_t *r) {
     if (r->out < 0 || !r->map) return;
     save(r);
     if (r->ss == SS_RAW) cue(r);
+    else if (r->total > 0 && r->bad == 0 && r->good == r->total) mds_write(r->iso, (unsigned long)r->total);   /* a complete disc: the Alcohol descriptor too */
 }
 
 void rescue_close(rescue_t *r) {

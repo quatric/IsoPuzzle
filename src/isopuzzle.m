@@ -101,8 +101,8 @@ static void on_update(void *ctx) {
     NSTimer *btimer;
     /* disc tools tab */
     NSComboBox *tSrc;
-    NSTextField *tImage, *tDirL, *tTitle, *tDrive, *tStat;
-    NSButton *tSplit, *tCss, *tSkip, *tBtn[6], *tCancel;
+    NSTextField *tImage, *tOpts, *tDirL, *tTitle, *tDrive, *tStat;
+    NSButton *tSplit, *tCss, *tSkip, *tBtn[7], *tCancel;
     NSProgressIndicator *tBar;
     NSTextView *tOut;
     NSString *tDir;
@@ -409,13 +409,16 @@ static void on_done(void *ctx) {
     tCancel = [self button:@"Cancel" x:98 y:152 w:62 action:@selector(toolsCancel:)]; [tCancel setEnabled:NO];
     tCss = [self check:@"Decrypt (libdvdcss)" x:170 y:154]; [tCss setFrame:NSMakeRect(170, 154, 140, 18)]; [tCss setState:NSOnState];
     tSkip = [self check:@"Skip ARccOS sectors" x:312 y:154]; [tSkip setFrame:NSMakeRect(312, 154, 160, 18)]; [tSkip setState:NSOnState];
-    tBar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 184, 460, 10)] autorelease];
+    [self label:@"Options" x:10 y:184 w:50];
+    tOpts = [self field:64 y:181 w:296]; [tOpts setStringValue:@"mds retries=3 verify"];
+    tBtn[6] = [self button:@"Read to ISO" x:366 y:181 w:100 action:@selector(toolsGo:)]; [tBtn[6] setTag:DT_READ];
+    tBar = [[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(10, 212, 460, 10)] autorelease];
     [tBar setIndeterminate:NO]; [tBar setMinValue:0]; [tBar setMaxValue:100]; [tr addSubview:tBar];
-    tStat = [self label:@"" x:10 y:196 w:460];
+    tStat = [self label:@"" x:10 y:224 w:460];
     [[tStat cell] setControlSize:NSSmallControlSize]; [tStat setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
-    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 216, 460, 174)] autorelease];
+    NSScrollView *sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 244, 460, 146)] autorelease];
     [sv setHasVerticalScroller:YES]; [sv setBorderType:NSBezelBorder];
-    tOut = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 440, 174)] autorelease];
+    tOut = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 440, 146)] autorelease];
     [tOut setEditable:NO]; [tOut setVerticallyResizable:YES]; [tOut setAutoresizingMask:NSViewWidthSizable];
     [tOut setMaxSize:NSMakeSize(1e7, 1e7)]; [[tOut textContainer] setWidthTracksTextView:YES];
     [tOut setFont:[NSFont userFixedPitchFontOfSize:10]]; [tOut setBackgroundColor:[NSColor whiteColor]];
@@ -434,7 +437,7 @@ static void on_done(void *ctx) {
     if (f) { [tDir release]; tDir = [f retain]; [tDirL setStringValue:f]; }
 }
 - (void)toolsEnable {
-    for (int i = 0; i < 6; i++) [tBtn[i] setEnabled:!tbusy];
+    for (int i = 0; i < 7; i++) [tBtn[i] setEnabled:!tbusy];
     [tCancel setEnabled:tbusy != 0];
 }
 - (void)toolsGo:(id)sender {
@@ -446,6 +449,7 @@ static void on_done(void *ctx) {
     snprintf(tjob.image, sizeof tjob.image, "%s", [[tImage stringValue] UTF8String]);
     snprintf(tjob.dir, sizeof tjob.dir, "%s", [tDir UTF8String]);
     snprintf(tjob.drive, sizeof tjob.drive, "%s", [[tDrive stringValue] UTF8String]);
+    snprintf(tjob.opts, sizeof tjob.opts, "%s", [[tOpts stringValue] UTF8String]);
     tjob.title = [tTitle intValue]; tjob.split = [tSplit state] == NSOnState; tjob.decrypt = [tCss state] == NSOnState; tjob.skipbad = [tSkip state] == NSOnState;
     if (op == DT_BURN) {
         if (NSRunAlertPanel(@"Burn image?", @"Write %@ to the disc in %@? A recordable disc cannot be erased afterwards.", @"Burn", @"Cancel", nil,
@@ -470,6 +474,8 @@ static void on_done(void *ctx) {
     [ttimer invalidate]; [ttimer release]; ttimer = nil;
     tbusy = 0; [tBar setDoubleValue:0]; [tStat setStringValue:@""];
     [self toolsEnable];
+    if (tjob.result >= 0 && tjob.beep) NSBeep();
+    if (tjob.result >= 0 && tjob.eject && tjob.op != DT_INFO && tjob.op != DT_TITLES) app_tray(tjob.src, 1);
 }
 - (void)toolsCancel:(id)s { tjob.cancel = 1; }
 

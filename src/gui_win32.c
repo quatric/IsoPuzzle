@@ -12,7 +12,7 @@
 enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PAUSE, ID_EXIT,
        ID_LOGP, ID_LOGM, ID_CLEAR, ID_GIVEP, ID_GIVEM, ID_EJECT, ID_DOWN, ID_LOG, ID_MAP, ID_BAR, ID_RAW, ID_FINISH,
        ID_TABS, ID_BSRC, ID_BOPEN, ID_BFILE, ID_TREE, ID_BEXTRACT, ID_BIMAGE, ID_BCARVE, ID_BCANCEL, ID_BBAR, ID_BSTAT,
-       ID_TSRC, ID_TSRCF, ID_TIMG, ID_TIMGF, ID_TDIR, ID_TDIRC, ID_TTITLE, ID_TDRIVE, ID_TSPLIT, ID_TB1, ID_TB2, ID_TB3, ID_TB4, ID_TB5, ID_TB6, ID_TCANCEL, ID_TCSS, ID_TSKIP, ID_TOUT, ID_TBAR, ID_TSTAT };
+       ID_TSRC, ID_TSRCF, ID_TIMG, ID_TIMGF, ID_TDIR, ID_TDIRC, ID_TTITLE, ID_TDRIVE, ID_TSPLIT, ID_TB1, ID_TB2, ID_TB3, ID_TB4, ID_TB5, ID_TB6, ID_TB7, ID_TOPTS, ID_TCANCEL, ID_TCSS, ID_TSKIP, ID_TOUT, ID_TBAR, ID_TSTAT };
 #define WM_LOG  (WM_APP + 1)
 #define WM_DONE (WM_APP + 2)
 #define WM_BDONE (WM_APP + 3)
@@ -22,7 +22,7 @@ enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PA
 #define TABH 24
 
 static app_t core;
-static HWND win, tabc, rpage, bpage, tpage, tsrc, timg, tdirl, ttitle, tdrive, tsplit, tcss, tskip, tbtn[6], tcancel, tbar, tstat, tout, parent, bsrc, tree, bextract, bimage, bcarve, bcancel, bbar, bstat, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
+static HWND win, tabc, rpage, bpage, tpage, tsrc, timg, tdirl, ttitle, tdrive, tsplit, tcss, tskip, tbtn[7], topts, tcancel, tbar, tstat, tout, parent, bsrc, tree, bextract, bimage, bcarve, bcancel, bbar, bstat, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
 static HFONT font;
 static int verbose, give;
 static upd_t upd;
@@ -259,7 +259,7 @@ static LRESULT browse_notify(NMHDR *nm) {
 
 /* ---- the Disc Tools tab: disc info, verify, DVD-Video titles, title / file copy, burn an image ---- */
 static void tools_enable(void) {
-    for (int i = 0; i < 6; i++) EnableWindow(tbtn[i], !tbusy);
+    for (int i = 0; i < 7; i++) EnableWindow(tbtn[i], !tbusy);
     EnableWindow(tcancel, tbusy != 0);
 }
 static void tools_line(const char *s) {   /* one result line, appended to the output box */
@@ -278,6 +278,7 @@ static void tools_go(int op) {
     GetWindowTextA(timg, tjob.image, sizeof tjob.image);
     snprintf(tjob.dir, sizeof tjob.dir, "%s", tdir);
     GetWindowTextA(tdrive, tjob.drive, sizeof tjob.drive);
+    GetWindowTextA(topts, tjob.opts, sizeof tjob.opts);
     GetWindowTextA(ttitle, buf, sizeof buf); tjob.title = atoi(buf);
     tjob.split = SendMessageA(tsplit, BM_GETCHECK, 0, 0) == BST_CHECKED;
     tjob.decrypt = SendMessageA(tcss, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -297,14 +298,18 @@ static void tools_tick(void) {
     if (tjob.total) SendMessageA(tbar, PBM_SETPOS, (WPARAM)(tjob.done * 100 / tjob.total), 0);
     if (tjob.what[0]) SetWindowTextA(tstat, tjob.what);
 }
-static void tools_done(void) { KillTimer(win, 5); tbusy = 0; SendMessageA(tbar, PBM_SETPOS, 0, 0); SetWindowTextA(tstat, ""); tools_enable(); }
+static void tools_done(void) {
+    KillTimer(win, 5); tbusy = 0; SendMessageA(tbar, PBM_SETPOS, 0, 0); SetWindowTextA(tstat, ""); tools_enable();
+    if (tjob.result >= 0 && tjob.beep) MessageBeep(MB_OK);
+    if (tjob.result >= 0 && tjob.eject && tjob.op != DT_INFO && tjob.op != DT_TITLES) app_tray(tjob.src, 1);
+}
 static void tools_command(int id) {
     char p[1024];
     switch (id) {
     case ID_TSRCF: if (pick_file(p)) SetWindowTextA(tsrc, p); break;
     case ID_TIMGF: if (pick_file(p)) SetWindowTextA(timg, p); break;
     case ID_TDIRC: if (pick_folder(p)) { snprintf(tdir, sizeof tdir, "%s", p); SetWindowTextA(tdirl, p); } break;
-    case ID_TB1: case ID_TB2: case ID_TB3: case ID_TB4: case ID_TB5: case ID_TB6: tools_go(id - ID_TB1 + 1); break;   /* DT_INFO .. DT_BURN */
+    case ID_TB1: case ID_TB2: case ID_TB3: case ID_TB4: case ID_TB5: case ID_TB6: case ID_TB7: tools_go(id - ID_TB1 + 1); break;   /* DT_INFO .. DT_BURN */
     case ID_TCANCEL: tjob.cancel = 1; break;
     }
 }
@@ -461,9 +466,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
     SendMessageA(tcss, BM_SETCHECK, BST_CHECKED, 0);
     tskip = mk("BUTTON", "Skip ARccOS sectors", BS_AUTOCHECKBOX | WS_TABSTOP, 312, 156, 160, 18, ID_TSKIP);
     SendMessageA(tskip, BM_SETCHECK, BST_CHECKED, 0);
-    tbar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 184, 460, 10, tpage, (HMENU)ID_TBAR, inst, NULL);
-    tstat = mk("STATIC", "", SS_LEFTNOWORDWRAP, 10, 196, 460, 16, ID_TSTAT);
-    tout = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 216, 460, 174, ID_TOUT);
+    mk("STATIC", "Options", 0, 10, 186, 50, 16, 0);
+    topts = mk("EDIT", "mds retries=3 verify", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 64, 182, 296, 22, ID_TOPTS);
+    tbtn[6] = btn("Read to ISO", 366, 181, 100, ID_TB7);
+    tbar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 212, 460, 10, tpage, (HMENU)ID_TBAR, inst, NULL);
+    tstat = mk("STATIC", "", SS_LEFTNOWORDWRAP, 10, 224, 460, 16, ID_TSTAT);
+    tout = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 244, 460, 146, ID_TOUT);
     SendMessageA(tout, EM_LIMITTEXT, 1 << 20, 0);
     tools_enable();
     parent = rpage;

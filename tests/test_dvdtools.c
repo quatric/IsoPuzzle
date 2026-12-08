@@ -1,5 +1,6 @@
 /* DVD-Video title table parsing, on hand-built IFO images */
 #include "dvdtools.h"
+#include "mds.h"
 #include <stdio.h>
 #include <string.h>
 static int bad;
@@ -27,6 +28,13 @@ int main(void) {
     CHECK(dt_parse_titles((const unsigned char *)"nonsense", 8, loader, NULL, t, 10) == -1);
     memset(vmg + 0xC4, 0xFF, 4);   /* a table pointer far outside the file */
     CHECK(dt_parse_titles(vmg, sizeof vmg, loader, NULL, t, 10) == -1);
+    {   /* the Alcohol descriptor: signature, DVD medium, one session and track, the sector count and the data file name */
+        unsigned char m[512]; FILE *f; size_t n;
+        CHECK(mds_write("test_mds_tmp.iso", 1579) == 0);
+        f = fopen("test_mds_tmp.mds", "rb"); n = f ? fread(m, 1, sizeof m, f) : 0; if (f) fclose(f); remove("test_mds_tmp.mds");
+        CHECK(n > 0xD8 && !memcmp(m, "MEDIA DESCRIPTOR", 16) && m[0x10] == 1 && m[0x11] == 3 && m[0x12] == 0x10 && m[0x14] == 1 && m[0x50] == 0x58);
+        CHECK(m[0x5C] == (1579 & 255) && m[0x5D] == (1579 >> 8) && m[0x70] == 2 && m[0x70 + 16] == 0 && m[0x70 + 17] == 8 && !strcmp((char *)m + 0xD8, "test_mds_tmp.iso"));
+    }
     printf(bad ? "%d failed\n" : "dvdtools tests passed\n", bad);
     return bad != 0;
 }

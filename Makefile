@@ -22,13 +22,13 @@ all: app
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/rescue.o: src/rescue.c src/rescue.h | $(BUILD)
+$(BUILD)/rescue.o: src/rescue.c src/rescue.h src/mds.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/app_core.o: src/app_core.c src/app_core.h src/rescue.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/%.o: src/%.c src/dd.h src/dvdtools.h src/updater.h | $(BUILD)
+$(BUILD)/%.o: src/%.c src/dd.h src/dvdtools.h src/updater.h src/mds.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # the Cocoa source is written for the oldest AppKit (manual retain/release, no blocks), so it is
