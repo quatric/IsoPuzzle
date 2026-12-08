@@ -176,6 +176,13 @@ static i64 win_read(dd_src *s, u64 off, void *buf, size_t n) {
     if (n > s->size - off) n = (size_t)(s->size - off);
     return s->parent->read(s->parent, ((struct win *)s->p)->base + off, buf, n);
 }
+int dd_locate(dd_node *n, u64 *abs) {
+    dd_vol *v = n->vol; u64 off;
+    if (!v || n->isdir || !v->ops->locate || !v->ops->locate(v, n, &off)) return 0;
+    for (dd_src *s = v->src; s; s = s->parent) if (s->read == win_read) off += ((struct win *)s->p)->base;
+    *abs = off;
+    return 1;
+}
 dd_src *dd_window(dd_ctx *c, dd_src *parent, u64 off, u64 len) {
     dd_src *s = src_new(c, parent);
     struct win *w = calloc(1, sizeof *w);
@@ -341,7 +348,7 @@ static i64 audio_read(dd_vol *v, dd_node *n, u64 off, void *buf, size_t len) {
     }
     return (i64)done;
 }
-const dd_fsops fs_audio_ops = {NULL, audio_read, NULL};
+const dd_fsops fs_audio_ops = {NULL, audio_read, NULL, NULL};
 dd_node *dd_add_audio(dd_ctx *c, dd_node *folder, dd_src *file, const char *name, u64 off, u64 len) {
     (void)c;
     dd_node *n = dd_add(folder, name, 0, len + 44);
@@ -579,6 +586,11 @@ static void safe_name(const char *in, char *out, size_t cap) {
     out[o] = 0;
     if (!o || !strcmp(out, ".") || !strcmp(out, "..")) strcpy(out, "_");
 }
+i64 (*dd_read_hook)(dd_node *, u64 off, void *buf, size_t n);
+static i64 rd(dd_node *n, u64 off, void *buf, size_t len) {
+    if (dd_read_hook) { i64 r = dd_read_hook(n, off, buf, len); if (r != -2) return r; }
+    return dd_read(n, off, buf, len);
+}
 u64 dd_split_limit;   /* 0: write every file whole; else files bigger than this are written as name.001, name.002, ... */
 struct ex { dd_progress cb; void *ud; u64 done, total; int bad, stop; };
 
@@ -608,11 +620,11 @@ static void extract_rec(dd_node *n, const char *dir, struct ex *e, int depth) {
     for (u64 off = 0; off < n->size && !e->stop; ) {
         size_t want = n->size - off < sizeof buf ? (size_t)(n->size - off) : sizeof buf;
         if (split && want > dd_split_limit - inpart) want = (size_t)(dd_split_limit - inpart);
-        i64 g = dd_read(n, off, buf, want);
+        i64 g = rd(n, off, buf, want);
         if (g != (i64)want) { /* retry sector by sector, zero-fill what cannot be read */
             for (size_t p = 0; p < want; p += 2048) {
                 size_t w2 = want - p < 2048 ? want - p : 2048;
-                i64 g2 = dd_read(n, off + p, buf + p, w2);
+                i64 g2 = rd(n, off + p, buf + p, w2);
                 if (g2 != (i64)w2) { memset(buf + p, 0, w2); fbad = 1; }
             }
         }

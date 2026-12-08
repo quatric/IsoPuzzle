@@ -103,6 +103,84 @@ static u64 vts_vob_bytes(dd_node *dir, int vts) {
     return t;
 }
 
+/* ---- CSS: libdvdcss, loaded at run time. It is not part of IsoPuzzle (as in VLC and HandBrake); when it is
+ * installed, scrambled VOB files are read through it and come out descrambled. ---- */
+#ifdef _WIN32
+#define DL_OPEN(n) LoadLibraryA(n)
+#define DL_SYM(h, n) ((void *)GetProcAddress((HMODULE)(h), n))
+#define DL_CLOSE(h) FreeLibrary((HMODULE)(h))
+#else
+#include <dlfcn.h>
+#define DL_OPEN(n) dlopen(n, RTLD_NOW)
+#define DL_SYM(h, n) dlsym(h, n)
+#define DL_CLOSE(h) dlclose(h)
+#endif
+enum { CSS_READ_DECRYPT = 1, CSS_SEEK_KEY = 2 };
+static struct {
+    void *lib; void *(*open)(const char *); int (*close)(void *); int (*seek)(void *, int, int); int (*read)(void *, void *, int, int);
+    const char *(*error)(void *);
+    void *h; dd_node *cur;
+} css;
+static int css_load(void) {
+    static const char *const names[] = {
+#if defined(_WIN32)
+        "libdvdcss-2.dll", "libdvdcss.dll",
+#elif defined(__APPLE__)
+        "libdvdcss.2.dylib", "/opt/homebrew/lib/libdvdcss.2.dylib", "/usr/local/lib/libdvdcss.2.dylib", "/opt/local/lib/libdvdcss.2.dylib", "libdvdcss.dylib",
+#else
+        "libdvdcss.so.2", "libdvdcss.so",
+#endif
+        NULL };
+    if (css.lib) return 1;
+    for (int i = 0; names[i] && !css.lib; i++) css.lib = DL_OPEN(names[i]);
+    if (!css.lib) return 0;
+    *(void **)&css.open = DL_SYM(css.lib, "dvdcss_open"); *(void **)&css.close = DL_SYM(css.lib, "dvdcss_close");
+    *(void **)&css.seek = DL_SYM(css.lib, "dvdcss_seek"); *(void **)&css.read = DL_SYM(css.lib, "dvdcss_read");
+    *(void **)&css.error = DL_SYM(css.lib, "dvdcss_error");
+    if (!css.open || !css.close || !css.seek || !css.read) { DL_CLOSE(css.lib); css.lib = NULL; return 0; }
+    return 1;
+}
+static int is_vob(dd_node *n) { size_t l = strlen(n->name); return !n->isdir && l > 4 && ieq(n->name + l - 4, ".VOB"); }
+static i64 css_hook(dd_node *n, u64 off, void *buf, size_t len) {
+    u64 abs;
+    if (!css.h || !is_vob(n) || off % 2048 || len < 2048 || !dd_locate(n, &abs) || abs % 2048) return -2;
+    if (css.cur != n) {   /* a new file: get its title key before reading it */
+        if (css.seek(css.h, (int)(abs / 2048), CSS_SEEK_KEY) < 0) return -2;
+        css.cur = n;
+    }
+    if (css.seek(css.h, (int)((abs + off) / 2048), 0) < 0) return -2;
+    int g = css.read(css.h, buf, (int)(len / 2048), CSS_READ_DECRYPT);
+    return g < 0 ? -1 : (i64)g * 2048;
+}
+static void css_begin(dt_job *j) {
+    if (!j->decrypt) return;
+    if (!css_load()) { say(j, "libdvdcss was not found: files are copied as stored, so an encrypted DVD stays encrypted. Install it (macOS: brew install libdvdcss; Linux: your libdvdcss2 package; Windows: put libdvdcss-2.dll next to IsoPuzzle.exe)."); return; }
+    css.h = css.open(j->src);
+    if (!css.h) { say(j, "libdvdcss cannot open %s; files are copied as stored.", j->src); return; }
+    css.cur = NULL; dd_read_hook = css_hook;
+    say(j, "Descrambling VOB files with libdvdcss.");
+}
+static void css_end(void) {
+    dd_read_hook = NULL;
+    if (css.h) { css.close(css.h); css.h = NULL; }
+}
+/* any sector of the first VOB whose PES header carries the scrambling-control bits */
+static int vob_scrambled(dd_ctx *c) {
+    dd_node *dir = video_ts(c);
+    if (!dir) return 0;
+    dd_expand(dir);
+    for (dd_node *k = dir->child; k; k = k->next) {
+        if (!is_vob(k) || k->size < 2048) continue;
+        static unsigned char b[2048];
+        for (u64 s = 0; s < 256 && (s + 1) * 2048 <= k->size; s++) {
+            if (dd_read(k, s * 2048, b, 2048) != 2048) break;
+            if (!b[0] && !b[1] && b[2] == 1 && b[3] == 0xBA && (b[0x14] & 0x30)) return 1;
+        }
+        if (strstr(k->name, "_1.VOB") || strstr(k->name, "_1.vob")) return 0;   /* the main VOB of a set had none */
+    }
+    return 0;
+}
+
 /* ---- progress for the copy jobs: dd_extract restarts at zero for each file, the job's bar does not ---- */
 struct pg { dt_job *j; u64 base, total; };
 static int pg_cb(void *ud, u64 done, u64 total, const char *what) {
@@ -122,12 +200,13 @@ static int copy_nodes(dt_job *j, dd_node **nodes, int cnt, const char *dir) {
     struct pg p = { j, 0, 0 }; int bad = 0;
     for (int i = 0; i < cnt; i++) p.total += node_bytes(nodes[i]);
     dd_split_limit = j->split ? 4294967296ULL - 2048 : 0;
+    css_begin(j);
     for (int i = 0; i < cnt; i++) {
         int r = dd_extract(nodes[i], dir, pg_cb, &p);
-        if (r < 0) { dd_split_limit = 0; return -1; }
+        if (r < 0) { dd_split_limit = 0; css_end(); return -1; }
         bad += r; p.base += node_bytes(nodes[i]);
     }
-    dd_split_limit = 0;
+    dd_split_limit = 0; css_end();
     return bad;
 }
 
@@ -158,6 +237,10 @@ static void do_info(dt_job *j) {
         else if (child_named(vol, "MPEGAV")) kind = "Video CD / Super Video CD (MPEGAV)";
         else if (child_named(vol, "AUDIO_TS")) kind = "DVD-Audio (AUDIO_TS)";
         say(j, "Content:  %s", kind ? kind : "data disc");
+        if (kind && video_ts(c)) {
+            int sc = vob_scrambled(c);
+            say(j, "Protection: %s%s", sc ? "CSS-scrambled" : "none found", sc ? (css_load() ? " (libdvdcss is installed)" : " (libdvdcss is not installed)") : "");
+        }
     }
     dd_close(c);
 }
@@ -214,7 +297,7 @@ static void do_copy(dt_job *j) {
     say(j, "Copying %s to %s%s", vol->name, j->dir, j->split ? " (splitting files over 4 GB)" : "");
     int r = copy_nodes(j, list, k, j->dir);
     j->result = r;
-    say(j, r < 0 ? "Cancelled or failed." : r > 0 ? "Done; %d file(s) had unreadable parts, zero-filled." : "Done. Files are copied exactly as stored; an encrypted DVD stays encrypted.", r);
+    say(j, r < 0 ? "Cancelled or failed." : r > 0 ? "Done; %d file(s) had unreadable parts, zero-filled." : "Done.", r);
     dd_close(c);
 }
 

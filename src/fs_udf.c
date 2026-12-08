@@ -133,7 +133,15 @@ static int udf_readdir(dd_vol *v, dd_node *d) {
 }
 
 static void destroy(dd_vol *v) { free(v->p); }
-static const dd_fsops udf_ops = {udf_readdir, udf_read, destroy};
+static int udf_locate(dd_vol *v, dd_node *n, u64 *off) {
+    struct ufile *f = n->x;
+    if (!f) { f = icb_load(v->p, v->src, (u32)n->a); n->x = f; }
+    if (!f || f->embed || f->n < 1 || f->e[0].type != 0) return 0;
+    for (int i = 1; i < f->n; i++) if (f->e[i].off != f->e[i - 1].off + f->e[i - 1].len) return 0;   /* fragmented */
+    *off = f->e[0].off;
+    return 1;
+}
+static const dd_fsops udf_ops = {udf_readdir, udf_read, destroy, udf_locate};
 
 int fs_udf_probe(dd_ctx *c, dd_src *s, dd_node *under) {
     u8 b[2048]; int nsr = 0;

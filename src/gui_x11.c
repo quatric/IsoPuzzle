@@ -294,7 +294,7 @@ static const btn_t tbtn[7] = {
     { 248, 124, 70, 24, "Rip Title", DT_RIP }, { 322, 124, 80, 24, "Copy Files", DT_COPY }, { 10, 152, 84, 24, "Burn Image", DT_BURN },
     { 98, 152, 62, 24, "Cancel", 99 },
 };
-static int tfocus = -1, tsplit, tscroll, tarm;
+static int tfocus = -1, tsplit, tcss = 1, tscroll, tarm;
 static dt_job tjob;
 static volatile int tbusy, tdone;
 static char tstatus[200];
@@ -322,7 +322,7 @@ static void tools_go(int op) {
     tjob.op = op; tjob.log = tools_log;
     snprintf(tjob.src, sizeof tjob.src, "%s", tfld[T_SRC].t); snprintf(tjob.image, sizeof tjob.image, "%s", tfld[T_IMG].t);
     snprintf(tjob.dir, sizeof tjob.dir, "%s", tfld[T_DIR].t); snprintf(tjob.drive, sizeof tjob.drive, "%s", tfld[T_DRIVE].t);
-    tjob.title = atoi(tfld[T_TITLE].t); tjob.split = tsplit;
+    tjob.title = atoi(tfld[T_TITLE].t); tjob.split = tsplit; tjob.decrypt = tcss;
     tdone = 0; tbusy = 1; tscroll = 0;
     if (pthread_create(&t, NULL, tworker, NULL)) { tbusy = 0; tools_log(NULL, "Cannot start the worker thread"); return; }
     pthread_detach(t);
@@ -340,6 +340,9 @@ static void draw_tools(void) {
     box(300, 96, 14, 14, white);
     if (tsplit) { XDrawLine(dpy, win, gc, 302, 98, 311, 107); XDrawLine(dpy, win, gc, 311, 98, 302, 107); }
     text(320, 107, "Split >4 GB");
+    box(176, 157, 14, 14, white);
+    if (tcss) { XDrawLine(dpy, win, gc, 178, 159, 187, 168); XDrawLine(dpy, win, gc, 187, 159, 178, 168); }
+    text(196, 168, "Decrypt (libdvdcss)");
     for (int i = 0; i < 7; i++) {
         int off = tbtn[i].id == 99 ? !tbusy : tbusy;
         box(tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h, off ? 0xB0B0B0 : light);
@@ -374,6 +377,7 @@ static void tclick(XButtonEvent *e) {
     tfocus = -1;
     for (int i = 0; i < NT; i++) if (inside(x, y, tfld[i].x, tfld[i].y, tfld[i].w, tfld[i].h)) tfocus = i;
     if (inside(x, y, 300, 96, 14, 14)) tsplit = !tsplit;
+    if (inside(x, y, 176, 157, 14, 14)) tcss = !tcss;
     for (int i = 0; i < 7; i++) if (inside(x, y, tbtn[i].x, tbtn[i].y, tbtn[i].w, tbtn[i].h)) {
         if (tbtn[i].id == 99) tjob.cancel = 1;
         else if (!tbusy) { tarm = was; tools_go(tbtn[i].id); }

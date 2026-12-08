@@ -39,6 +39,7 @@ typedef struct dd_fsops {
     int (*readdir)(struct dd_vol *, dd_node *);
     i64 (*read)(struct dd_vol *, dd_node *, u64 off, void *buf, size_t n);
     void (*destroy)(struct dd_vol *);
+    int (*locate)(struct dd_vol *, dd_node *, u64 *off);   /* optional: where a contiguous file starts in the volume's source */
 } dd_fsops;
 
 typedef struct dd_vol {
@@ -68,6 +69,10 @@ i64 dd_read(dd_node *, u64 off, void *buf, size_t n);      /* file contents; unr
 int dd_extract(dd_node *, const char *outdir, dd_progress, void *ud); /* file or whole folder; returns #unreadable files, -1 cancelled/error */
 int dd_image(dd_ctx *, const char *out, dd_progress, void *ud);        /* whole medium -> file; returns #bad sectors, -1 error */
 int dd_carve(dd_ctx *, const char *outdir, dd_progress, void *ud);     /* returns #files, -1 error */
+/* While set, extraction asks this first for file contents: return the bytes read, -1 on error, or -2 to
+ * let the ordinary reader handle it (used to read CSS-scrambled VOB files through libdvdcss). */
+extern i64 (*dd_read_hook)(dd_node *, u64 off, void *buf, size_t n);
+int dd_locate(dd_node *, u64 *abs);                        /* absolute byte offset of a contiguous file on the whole medium; 0 if unknown */
 extern u64 dd_split_limit;                                  /* bytes per part when extracting; 0 = do not split */
 void dd_path(dd_node *, char *out, size_t n);              /* "Vol/dir/file" */
 const char *dd_human(u64 n, char *buf);                    /* "1.4 MB" */

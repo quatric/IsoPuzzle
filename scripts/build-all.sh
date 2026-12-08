@@ -19,10 +19,10 @@ mkdir -p build
 case $1 in
 linux)
   d=$OUT/linux-$(uname -m); mkdir -p "$d"
-  ${CC:-gcc} $COMMON $V src/gui_x11.c src/app_core.c src/rescue.c $BROWSE -lX11 -lpthread -o "$d/IsoPuzzle"
+  ${CC:-gcc} $COMMON $V src/gui_x11.c src/app_core.c src/rescue.c $BROWSE -lX11 -lpthread -ldl -o "$d/IsoPuzzle"
   ${CC:-gcc} $COMMON tests/test_rescue.c src/rescue.c -o build/test_rescue && build/test_rescue
   ${CC:-gcc} $COMMON tests/test_finish.c src/app_core.c src/rescue.c -lpthread -o build/test_finish && build/test_finish
-  ${CC:-gcc} $COMMON tests/test_dvdtools.c src/dvdtools.c src/dd_core.c src/fs_*.c -o build/test_dvdtools && build/test_dvdtools
+  ${CC:-gcc} $COMMON tests/test_dvdtools.c src/dvdtools.c src/dd_core.c src/fs_*.c -ldl -o build/test_dvdtools && build/test_dvdtools
   ${CC:-gcc} $COMMON -DAPP_VERSION=\"1.0.0\" tests/test_updater.c src/updater.c -lpthread -o build/test_updater && build/test_updater
   ;;
 windows)

@@ -12,7 +12,7 @@
 enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PAUSE, ID_EXIT,
        ID_LOGP, ID_LOGM, ID_CLEAR, ID_GIVEP, ID_GIVEM, ID_EJECT, ID_DOWN, ID_LOG, ID_MAP, ID_BAR, ID_RAW, ID_FINISH,
        ID_TABS, ID_BSRC, ID_BOPEN, ID_BFILE, ID_TREE, ID_BEXTRACT, ID_BIMAGE, ID_BCARVE, ID_BCANCEL, ID_BBAR, ID_BSTAT,
-       ID_TSRC, ID_TSRCF, ID_TIMG, ID_TIMGF, ID_TDIR, ID_TDIRC, ID_TTITLE, ID_TDRIVE, ID_TSPLIT, ID_TB1, ID_TB2, ID_TB3, ID_TB4, ID_TB5, ID_TB6, ID_TCANCEL, ID_TOUT, ID_TBAR, ID_TSTAT };
+       ID_TSRC, ID_TSRCF, ID_TIMG, ID_TIMGF, ID_TDIR, ID_TDIRC, ID_TTITLE, ID_TDRIVE, ID_TSPLIT, ID_TB1, ID_TB2, ID_TB3, ID_TB4, ID_TB5, ID_TB6, ID_TCANCEL, ID_TCSS, ID_TOUT, ID_TBAR, ID_TSTAT };
 #define WM_LOG  (WM_APP + 1)
 #define WM_DONE (WM_APP + 2)
 #define WM_BDONE (WM_APP + 3)
@@ -22,7 +22,7 @@ enum { ID_SRC = 100, ID_LD, ID_EJ, ID_IMPORT, ID_DIR, ID_CHANGE, ID_START, ID_PA
 #define TABH 24
 
 static app_t core;
-static HWND win, tabc, rpage, bpage, tpage, tsrc, timg, tdirl, ttitle, tdrive, tsplit, tbtn[6], tcancel, tbar, tstat, tout, parent, bsrc, tree, bextract, bimage, bcarve, bcancel, bbar, bstat, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
+static HWND win, tabc, rpage, bpage, tpage, tsrc, timg, tdirl, ttitle, tdrive, tsplit, tcss, tbtn[6], tcancel, tbar, tstat, tout, parent, bsrc, tree, bextract, bimage, bcarve, bcancel, bbar, bstat, stat, src, dirl, logv, bar, map, logl, givel, startb, pauseb, finishb, ejectc, downc, rawc;
 static HFONT font;
 static int verbose, give;
 static upd_t upd;
@@ -280,6 +280,7 @@ static void tools_go(int op) {
     GetWindowTextA(tdrive, tjob.drive, sizeof tjob.drive);
     GetWindowTextA(ttitle, buf, sizeof buf); tjob.title = atoi(buf);
     tjob.split = SendMessageA(tsplit, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    tjob.decrypt = SendMessageA(tcss, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (op == DT_BURN) {
         char q[1300]; const char *img = strrchr(tjob.image, '\\');
         snprintf(q, sizeof q, "Write %s to the disc in %s?\n\nA recordable disc cannot be erased afterwards.", img ? img + 1 : tjob.image, tjob.drive[0] ? tjob.drive : "the drive you choose");
@@ -455,6 +456,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show) {
       static const int xs[6] = { 10, 92, 160, 248, 322, 10 }, ws[6] = { 78, 64, 84, 70, 80, 84 }, ys[6] = { 124, 124, 124, 124, 124, 152 };
       for (int i = 0; i < 6; i++) tbtn[i] = btn(names[i], xs[i], ys[i], ws[i], ID_TB1 + i); }
     tcancel = btn("Cancel", 98, 152, 62, ID_TCANCEL);
+    tcss = mk("BUTTON", "Decrypt with libdvdcss", BS_AUTOCHECKBOX | WS_TABSTOP, 176, 156, 200, 18, ID_TCSS);
+    SendMessageA(tcss, BM_SETCHECK, BST_CHECKED, 0);
     tbar = CreateWindowA(PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE, 10, 184, 460, 10, tpage, (HMENU)ID_TBAR, inst, NULL);
     tstat = mk("STATIC", "", SS_LEFTNOWORDWRAP, 10, 196, 460, 16, ID_TSTAT);
     tout = mk("EDIT", "", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 10, 216, 460, 174, ID_TOUT);

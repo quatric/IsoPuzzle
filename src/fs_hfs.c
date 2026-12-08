@@ -136,7 +136,7 @@ static void hfs_destroy(dd_vol *v) {
     for (size_t i = 0; i < h->n; i++) free(h->e[i].name);
     free(h->e); free(h);
 }
-static const dd_fsops hfs_ops = {hfs_readdir, hfs_read, hfs_destroy};
+static const dd_fsops hfs_ops = {hfs_readdir, hfs_read, hfs_destroy, NULL};
 
 static int mount(dd_ctx *c, dd_src *s, dd_node *under, int plus, u32 bs, u64 base, const struct hext *ce, int nce, u64 clen, const char *deflabel) {
     struct hfs *h = calloc(1, sizeof *h);

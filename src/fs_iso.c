@@ -67,7 +67,8 @@ static int iso_readdir(dd_vol *v, dd_node *d) {
 }
 
 static void destroy(dd_vol *v) { free(v->p); }
-static const dd_fsops iso_ops = {iso_readdir, iso_read, destroy};
+static int iso_locate(dd_vol *v, dd_node *n, u64 *off) { (void)v; *off = n->a * 2048; return 1; }
+static const dd_fsops iso_ops = {iso_readdir, iso_read, destroy, iso_locate};
 
 static void boot_images(dd_src *s, u32 cat, struct iso *iso) {
     u8 e[2048];

@@ -113,7 +113,7 @@ static int fat_readdir(dd_vol *v, dd_node *d) {
     return 0;
 }
 static void fat_destroy(dd_vol *v) { struct fat *f = v->p; free(f->fat); free(f); }
-static const dd_fsops fat_ops = {fat_readdir, fat_read, fat_destroy};
+static const dd_fsops fat_ops = {fat_readdir, fat_read, fat_destroy, NULL};
 
 int fs_fat_probe(dd_ctx *c, dd_src *s, dd_node *under) {
     u8 b[512];

@@ -50,10 +50,10 @@ a readable file system. Use it on the image the Rescue tab just made to see what
 
 ## Disc Tools tab
 
-The third tab covers what a disc utility like DVD Decrypter does, apart from decryption:
+The third tab covers what a disc utility like DVD Decrypter does:
 
-- **Disc Info**: size, sector count, media guess (CD, DVD-5, DVD-9), file-system layout, volumes and the kind
-  of content (DVD-Video, Blu-ray, Video CD, DVD-Audio).
+- **Disc Info**: size, sector count, media guess (CD, DVD-5, DVD-9), file-system layout, volumes, the kind
+  of content (DVD-Video, Blu-ray, Video CD, DVD-Audio) and whether the VOB files are CSS-scrambled.
 - **Verify**: reads every sector, counts the unreadable ones and prints a CRC-32; with an image chosen, it also
   compares the disc with that image sector by sector.
 - **List Titles** and **Rip Title** (IFO mode): lists a DVD-Video's titles with chapters, angles, length and size,
@@ -63,8 +63,13 @@ The third tab covers what a disc utility like DVD Decrypter does, apart from dec
 - **Burn Image**: writes the chosen image with the system's own burner: `hdiutil` on macOS, `xorriso`, `wodim` or
   `growisofs` on Linux, Windows Disc Image Burner (`isoburn.exe`, Windows 7 and later) on Windows.
 
-Copies are exact: a CSS-encrypted DVD stays encrypted, IsoPuzzle has no decryption. Burning is untested on
-real recorders so far.
+**Decrypt with libdvdcss** (on by default) makes Rip Title and Copy Files read scrambled VOB files through
+[libdvdcss](https://www.videolan.org/developers/libdvdcss.html), so the copies play without the disc. IsoPuzzle
+does not include libdvdcss; it uses the copy you have installed (macOS: `brew install libdvdcss`, Linux: your
+`libdvdcss2` package, Windows: `libdvdcss-2.dll` next to `IsoPuzzle.exe`) and says so in the output when there
+is none, in which case files are copied as stored. Whether you may descramble a disc depends on where you live
+and on the disc; that is yours to check. Everything else is copied exactly. Burning is untested on real
+recorders so far.
 
 ## Updates
 
