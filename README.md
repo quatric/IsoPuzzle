@@ -38,7 +38,7 @@ from a terminal with `sudo` if the raw disc node is not readable by your account
 It can also start straight away from a terminal: `IsoPuzzle <drive or image file> [output folder]`.
 
 Not done: C2 error pointers, drive read-offset calibration and AccurateRip-style verification for
-Audio CDs, and reading the table of contents (so no per-track split).
+Audio CDs, and a per-track split (the table of contents is read for Disc Info, see below).
 
 ## Browse tab
 
@@ -54,6 +54,13 @@ The third tab covers what a disc utility like DVD Decrypter does:
 
 - **Disc Info**: size, sector count, media guess (CD, DVD-5, DVD-9), file-system layout, volumes, the kind
   of content (DVD-Video, Blu-ray, Video CD, DVD-Audio) and whether the VOB files are CSS-scrambled.
+  On a drive it also reads the lead-in, as Nero DiscSpeed's disc info does. For a CD that is the table of
+  contents from the lead-in's Q sub-channel: each session's type, first and last track, and the lead-out;
+  for each track its type (audio or data), start, length, copy permission, pre-emphasis and 4-channel flag.
+  For a DVD it is the physical format: book (DVD-ROM, DVD-R, DVD+RW, ...), version, disc size, layers, layer
+  type, track path and the data zone's sectors. On macOS the CD table of contents is read through the system
+  ioctl; the DVD physical format needs Linux or Windows, where the drive gets a SCSI command. Only tested on
+  hand-built responses (`tests/test_leadin.c`), not yet on a real drive.
 - **Verify**: reads every sector, counts the unreadable ones and prints a CRC-32; with an image chosen, it also
   compares the disc with that image sector by sector.
 - **List Titles** and **Rip Title** (IFO mode): lists a DVD-Video's titles with chapters, angles, length and size,

@@ -1,5 +1,6 @@
 /* Disc Tools engine; see dvdtools.h. */
 #include "dvdtools.h"
+#include "leadin.h"
 #include "mds.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -604,6 +605,7 @@ static dd_ctx *open_src(dt_job *j)
     if (!c) say(j, "Cannot open %s: %s", j->src, err);
     return c;
 }
+static void leadin_say(void *ctx, const char *line) { say((dt_job *)ctx, "%s", line); }
 static void do_info(dt_job *j)
 {
     dd_ctx *c = open_src(j);
@@ -644,6 +646,7 @@ static void do_info(dt_job *j)
                 sc ? (css_load() ? " (libdvdcss is installed)" : " (libdvdcss is not installed)") : "");
         }
     }
+    (void)leadin_info(j->src, size, leadin_say, j);   /* drives only: the CD table of contents or the DVD physical format */
     dd_close(c);
 }
 static int main_title(const dt_title *t, int cnt)

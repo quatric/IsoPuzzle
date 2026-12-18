@@ -15,7 +15,7 @@ BUILD   = build
 APP     = $(BUILD)/IsoPuzzle.app
 CORE    = $(BUILD)/rescue.o $(BUILD)/app_core.o
 # the disc browser (discdig's engine) and the self-updater, linked into the GUI only
-EXTRA   = $(addprefix $(BUILD)/,dd_core.o fs_iso.o fs_udf.o fs_hfs.o fs_fat.o fs_part.o dvdtools.o updater.o)
+EXTRA   = $(addprefix $(BUILD)/,dd_core.o fs_iso.o fs_udf.o fs_hfs.o fs_fat.o fs_part.o dvdtools.o leadin.o updater.o)
 
 all: app
 
@@ -28,7 +28,7 @@ $(BUILD)/rescue.o: src/rescue.c src/rescue.h src/mds.h | $(BUILD)
 $(BUILD)/app_core.o: src/app_core.c src/app_core.h src/rescue.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/%.o: src/%.c src/dd.h src/dvdtools.h src/updater.h src/mds.h | $(BUILD)
+$(BUILD)/%.o: src/%.c src/dd.h src/dvdtools.h src/leadin.h src/updater.h src/mds.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # the Cocoa source is written for the oldest AppKit (manual retain/release, no blocks), so it is
@@ -53,14 +53,18 @@ $(BUILD)/test_finish: tests/test_finish.c $(CORE) | $(BUILD)
 $(BUILD)/test_updater: tests/test_updater.c $(BUILD)/updater.o | $(BUILD)
 	$(CC) $(CFLAGS) $^ -o $@
 
-$(BUILD)/test_dvdtools: tests/test_dvdtools.c $(addprefix $(BUILD)/,dvdtools.o dd_core.o fs_iso.o fs_udf.o fs_hfs.o fs_fat.o fs_part.o) | $(BUILD)
+$(BUILD)/test_dvdtools: tests/test_dvdtools.c $(addprefix $(BUILD)/,dvdtools.o leadin.o dd_core.o fs_iso.o fs_udf.o fs_hfs.o fs_fat.o fs_part.o) | $(BUILD)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(BUILD)/test_rescue $(BUILD)/test_finish $(BUILD)/test_updater $(BUILD)/test_dvdtools
+$(BUILD)/test_leadin: tests/test_leadin.c $(BUILD)/leadin.o | $(BUILD)
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(BUILD)/test_rescue $(BUILD)/test_finish $(BUILD)/test_updater $(BUILD)/test_dvdtools $(BUILD)/test_leadin
 	$(BUILD)/test_rescue
 	$(BUILD)/test_finish
 	$(BUILD)/test_updater
 	$(BUILD)/test_dvdtools
+	$(BUILD)/test_leadin
 
 install: all
 	cp -R "$(APP)" /Applications/
